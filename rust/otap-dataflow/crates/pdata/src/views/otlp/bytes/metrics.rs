@@ -36,10 +36,10 @@ use crate::proto::consts::wire_types;
 use crate::schema::{SpanId, TraceId};
 use crate::views::otlp::bytes::common::{KeyValueIter, RawInstrumentationScope, RawKeyValue};
 use crate::views::otlp::bytes::decode::{
-    FieldRanges, ProtoBytesParser, RepeatedFieldEncodings, RepeatedFieldProtoBytesParser,
-    RepeatedFixed64Iter, RepeatedVarintIter, decode_sint32, field_value_range,
-    from_option_nonzero_range_to_primitive, read_len_delim, read_varint, to_nonzero_range,
-    validate_message_wire_format,
+    FieldRanges, MergedFieldParser, MergedRepeatedFieldIter, ProtoBytesParser,
+    RepeatedFieldEncodings, RepeatedFieldProtoBytesParser, RepeatedFixed64Iter, RepeatedVarintIter,
+    decode_sint32, from_option_nonzero_range_to_primitive, read_len_delim, read_varint,
+    to_nonzero_range, validate_message_wire_format,
 };
 use crate::views::otlp::bytes::resource::RawResource;
 use otel_arrow_dfe_pdata_views::views::common::Str;
@@ -258,116 +258,245 @@ pub struct RawData<'a> {
     metric_buf: &'a [u8],
 }
 
-/// Iterator yielding the body slice of each occurrence of a given length-delimited field
-/// number within a buffer, in wire order.
+/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of a `Gauge`
+/// metric "data" variant, merged across all occurrences of the variant.
 ///
-/// This is used to merge repeated occurrences of a metric "data" oneof variant: every
-/// occurrence of e.g. `METRIC_GAUGE` within the Metric buffer is visited so their contents
-/// can be combined per protobuf merge semantics.
-#[derive(Clone)]
-struct FieldOccurrenceIter<'a> {
-    buf: &'a [u8],
-    pos: usize,
-    field_num: u64,
+/// A gauge has only the repeated `data_points` field, for which we keep the first offset (the
+/// entry point for the repeated iterator); the merge/concatenation across occurrences is driven
+/// live by the shared [`MergedFieldParser`] cursor.
+#[derive(Default)]
+pub struct GaugeFieldRanges {
+    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
 }
 
-impl<'a> FieldOccurrenceIter<'a> {
-    fn new(buf: &'a [u8], field_num: u64) -> Self {
-        Self {
-            buf,
-            pos: 0,
-            field_num,
+impl FieldRanges for GaugeFieldRanges {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
+        let range = match field_num {
+            GAUGE_DATA_POINTS => self.first_data_point.get(),
+            _ => return None,
+        };
+        from_option_nonzero_range_to_primitive(range)
+    }
+
+    fn set_field_range(&self, field_num: u64, wire_type: u64, start: usize, end: usize) {
+        let range = match to_nonzero_range(start, end) {
+            Some(range) => range,
+            None => return,
+        };
+
+        if field_num == GAUGE_DATA_POINTS
+            && wire_type == wire_types::LEN
+            && self.first_data_point.get().is_none()
+        {
+            self.first_data_point.set(Some(range));
         }
     }
 }
 
-impl<'a> Iterator for FieldOccurrenceIter<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.pos < self.buf.len() {
-            let (tag, next_pos) = read_varint(self.buf, self.pos)?;
-            let field = tag >> 3;
-            let wire_type = tag & 7;
-            let (start, end) = field_value_range(self.buf, wire_type, next_pos)?;
-            self.pos = end;
-
-            if field == self.field_num && wire_type == wire_types::LEN {
-                return Some(&self.buf[start..end]);
-            }
-        }
-
-        None
-    }
-}
-
-/// Reads a singular scalar varint sub-field from a metric "data" oneof variant, applying
-/// protobuf merge semantics across repeated occurrences of the winning variant.
+/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of a `Sum`
+/// metric "data" variant, merged across all occurrences of the variant.
 ///
-/// When a singular field appears across multiple occurrences of the merged message, the value
-/// from the last occurrence that sets it wins. This walks every occurrence of `outer_field`
-/// within `metric_buf`, and within each occurrence reads the last-set value of
-/// `scalar_field`, keeping the value from the last occurrence that provides one. Returns `None`
-/// when no occurrence sets the scalar.
-fn merged_scalar_varint(metric_buf: &[u8], outer_field: u64, scalar_field: u64) -> Option<u64> {
-    let mut winner = None;
-    for occurrence in FieldOccurrenceIter::new(metric_buf, outer_field) {
-        // Within a single occurrence a singular scalar may itself appear more than once; the
-        // last value in wire order wins, so keep scanning to the end of the occurrence body.
-        let mut pos = 0;
-        while pos < occurrence.len() {
-            let (tag, next_pos) = read_varint(occurrence, pos)?;
-            let field = tag >> 3;
-            let wire_type = tag & 7;
-            let (start, end) = field_value_range(occurrence, wire_type, next_pos)?;
-            pos = end;
+/// The repeated `data_points` field keeps its first offset; the singular scalar sub-fields
+/// (`aggregation_temporality`, `is_monotonic`) overwrite on every occurrence so that, once the
+/// parse is sealed, the cached range is the value from the last occurrence that set it.
+#[derive(Default)]
+pub struct SumFieldRanges {
+    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+    aggregation_temporality: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+    is_monotonic: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+}
 
-            if field == scalar_field && wire_type == wire_types::VARINT {
-                if let Some((val, _)) = read_varint(occurrence, start) {
-                    winner = Some(val);
-                }
-            }
-        }
+impl FieldRanges for SumFieldRanges {
+    fn new() -> Self {
+        Self::default()
     }
 
-    winner
+    fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
+        let range = match field_num {
+            SUM_DATA_POINTS => self.first_data_point.get(),
+            SUM_AGGREGATION_TEMPORALITY => self.aggregation_temporality.get(),
+            SUM_IS_MONOTONIC => self.is_monotonic.get(),
+            _ => return None,
+        };
+        from_option_nonzero_range_to_primitive(range)
+    }
+
+    fn set_field_range(&self, field_num: u64, wire_type: u64, start: usize, end: usize) {
+        let range = match to_nonzero_range(start, end) {
+            Some(range) => range,
+            None => return,
+        };
+
+        match field_num {
+            SUM_DATA_POINTS if wire_type == wire_types::LEN && self.first_data_point.get().is_none() => {
+                self.first_data_point.set(Some(range));
+            }
+            SUM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
+                self.aggregation_temporality.set(Some(range));
+            }
+            SUM_IS_MONOTONIC if wire_type == wire_types::VARINT => {
+                self.is_monotonic.set(Some(range));
+            }
+            _ => { /* ignore */ }
+        }
+    }
+}
+
+/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of a
+/// `Histogram` metric "data" variant, merged across all occurrences of the variant.
+#[derive(Default)]
+pub struct HistogramFieldRanges {
+    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+    aggregation_temporality: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+}
+
+impl FieldRanges for HistogramFieldRanges {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
+        let range = match field_num {
+            HISTOGRAM_DATA_POINTS => self.first_data_point.get(),
+            HISTOGRAM_AGGREGATION_TEMPORALITY => self.aggregation_temporality.get(),
+            _ => return None,
+        };
+        from_option_nonzero_range_to_primitive(range)
+    }
+
+    fn set_field_range(&self, field_num: u64, wire_type: u64, start: usize, end: usize) {
+        let range = match to_nonzero_range(start, end) {
+            Some(range) => range,
+            None => return,
+        };
+
+        match field_num {
+            HISTOGRAM_DATA_POINTS
+                if wire_type == wire_types::LEN && self.first_data_point.get().is_none() =>
+            {
+                self.first_data_point.set(Some(range));
+            }
+            HISTOGRAM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
+                self.aggregation_temporality.set(Some(range));
+            }
+            _ => { /* ignore */ }
+        }
+    }
+}
+
+/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of an
+/// `ExponentialHistogram` metric "data" variant, merged across all occurrences of the variant.
+#[derive(Default)]
+pub struct ExpHistogramFieldRanges {
+    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+    aggregation_temporality: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+}
+
+impl FieldRanges for ExpHistogramFieldRanges {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
+        let range = match field_num {
+            EXPONENTIAL_HISTOGRAM_DATA_POINTS => self.first_data_point.get(),
+            EXPONENTIAL_HISTOGRAM_AGGREGATION_TEMPORALITY => self.aggregation_temporality.get(),
+            _ => return None,
+        };
+        from_option_nonzero_range_to_primitive(range)
+    }
+
+    fn set_field_range(&self, field_num: u64, wire_type: u64, start: usize, end: usize) {
+        let range = match to_nonzero_range(start, end) {
+            Some(range) => range,
+            None => return,
+        };
+
+        match field_num {
+            EXPONENTIAL_HISTOGRAM_DATA_POINTS
+                if wire_type == wire_types::LEN && self.first_data_point.get().is_none() =>
+            {
+                self.first_data_point.set(Some(range));
+            }
+            EXPONENTIAL_HISTOGRAM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
+                self.aggregation_temporality.set(Some(range));
+            }
+            _ => { /* ignore */ }
+        }
+    }
+}
+
+/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of a
+/// `Summary` metric "data" variant, merged across all occurrences of the variant.
+#[derive(Default)]
+pub struct SummaryFieldRanges {
+    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+}
+
+impl FieldRanges for SummaryFieldRanges {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
+        let range = match field_num {
+            SUMMARY_DATA_POINTS => self.first_data_point.get(),
+            _ => return None,
+        };
+        from_option_nonzero_range_to_primitive(range)
+    }
+
+    fn set_field_range(&self, field_num: u64, wire_type: u64, start: usize, end: usize) {
+        let range = match to_nonzero_range(start, end) {
+            Some(range) => range,
+            None => return,
+        };
+
+        if field_num == SUMMARY_DATA_POINTS
+            && wire_type == wire_types::LEN
+            && self.first_data_point.get().is_none()
+        {
+            self.first_data_point.set(Some(range));
+        }
+    }
 }
 
 /// Implementation of [`GaugeView`]
 ///
-/// Backed by the Metric buffer and the "data" oneof field number of the winning variant. All
-/// occurrences of that field within the Metric buffer are merged per protobuf semantics.
+/// Backed by a [`MergedFieldParser`] over every occurrence of the winning "data" oneof variant
+/// within the Metric buffer, so all occurrences are merged per protobuf semantics while sharing
+/// a single cursor and field-range cache across accessors.
 pub struct RawGauge<'a> {
-    metric_buf: &'a [u8],
-    field_num: u64,
+    byte_parser: MergedFieldParser<'a, GaugeFieldRanges>,
 }
 
-/// Implementation of [`SumView`] backed by the Metric buffer and the winning "data" oneof
-/// field number. All occurrences of that field are merged per protobuf semantics.
+/// Implementation of [`SumView`] backed by a merged parser over every occurrence of the winning
+/// "data" oneof variant. All occurrences are merged per protobuf semantics.
 pub struct RawSum<'a> {
-    metric_buf: &'a [u8],
-    field_num: u64,
+    byte_parser: MergedFieldParser<'a, SumFieldRanges>,
 }
 
-/// Implementation of [`HistogramView`] backed by the Metric buffer and the winning "data"
-/// oneof field number. All occurrences of that field are merged per protobuf semantics.
+/// Implementation of [`HistogramView`] backed by a merged parser over every occurrence of the
+/// winning "data" oneof variant. All occurrences are merged per protobuf semantics.
 pub struct RawHistogram<'a> {
-    metric_buf: &'a [u8],
-    field_num: u64,
+    byte_parser: MergedFieldParser<'a, HistogramFieldRanges>,
 }
 
-/// Implementation of [`ExponentialHistogramView`] backed by the Metric buffer and the winning
-/// "data" oneof field number. All occurrences of that field are merged per protobuf semantics.
+/// Implementation of [`ExponentialHistogramView`] backed by a merged parser over every
+/// occurrence of the winning "data" oneof variant. All occurrences are merged per protobuf
+/// semantics.
 pub struct RawExpHistogram<'a> {
-    metric_buf: &'a [u8],
-    field_num: u64,
+    byte_parser: MergedFieldParser<'a, ExpHistogramFieldRanges>,
 }
 
-/// Implementation of [`SummaryView`] backed by the Metric buffer and the winning "data" oneof
-/// field number. All occurrences of that field are merged per protobuf semantics.
+/// Implementation of [`SummaryView`] backed by a merged parser over every occurrence of the
+/// winning "data" oneof variant. All occurrences are merged per protobuf semantics.
 pub struct RawSummary<'a> {
-    metric_buf: &'a [u8],
-    field_num: u64,
+    byte_parser: MergedFieldParser<'a, SummaryFieldRanges>,
 }
 
 /// Implementation of [`NumberDataPointView`] backed by buffer containing proto serialized
@@ -983,58 +1112,20 @@ impl<'a> Iterator for MetricIter<'a> {
     }
 }
 
-/// Iterator yielding each data-point body slice of a metric "data" variant, concatenated
-/// across every occurrence of the winning oneof field within the Metric buffer.
-///
-/// Protobuf merge semantics require repeated occurrences of the winning variant to have their
-/// repeated `data_points` concatenated. This iterator walks each occurrence of the outer field
-/// (e.g. `METRIC_GAUGE`) and, within each, walks its data-point field (always field number 1
-/// in the metric data messages), yielding the data-point bodies in order.
-#[derive(Clone)]
-struct MergedDataPointSlices<'a> {
-    occurrences: FieldOccurrenceIter<'a>,
-    current: Option<FieldOccurrenceIter<'a>>,
-    data_point_field: u64,
-}
-
-impl<'a> MergedDataPointSlices<'a> {
-    fn new(metric_buf: &'a [u8], outer_field: u64, data_point_field: u64) -> Self {
-        Self {
-            occurrences: FieldOccurrenceIter::new(metric_buf, outer_field),
-            current: None,
-            data_point_field,
-        }
-    }
-}
-
-impl<'a> Iterator for MergedDataPointSlices<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(current) = self.current.as_mut() {
-                if let Some(slice) = current.next() {
-                    return Some(slice);
-                }
-                self.current = None;
-            }
-
-            let next_occurrence = self.occurrences.next()?;
-            self.current = Some(FieldOccurrenceIter::new(
-                next_occurrence,
-                self.data_point_field,
-            ));
-        }
-    }
-}
-
 /// Iterator of NumberDataPoint - produces implementation of [`NumberDataPointView`] from the
 /// merged data points of a Gauge or Sum metric data variant.
-pub struct NumberDataPointIter<'a> {
-    slices: MergedDataPointSlices<'a>,
+///
+/// It is generic over the variant's occurrence [`FieldRanges`] (`GaugeFieldRanges` or
+/// `SumFieldRanges`) because it rides the variant view's shared merged cursor so that a partial
+/// walk resumes for later scalar reads.
+pub struct NumberDataPointIter<'a, T: FieldRanges> {
+    slices: MergedRepeatedFieldIter<'a, T>,
 }
 
-impl<'a> Iterator for NumberDataPointIter<'a> {
+impl<'a, T> Iterator for NumberDataPointIter<'a, T>
+where
+    T: FieldRanges,
+{
     type Item = RawNumberDataPoint<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -1048,7 +1139,7 @@ impl<'a> Iterator for NumberDataPointIter<'a> {
 /// Iterator of HistogramDatapoint - produces implementation of [`HistogramDataPointView`]
 /// from the merged data points of a Histogram metric data variant.
 pub struct HistogramDataPointIter<'a> {
-    slices: MergedDataPointSlices<'a>,
+    slices: MergedRepeatedFieldIter<'a, HistogramFieldRanges>,
 }
 
 impl<'a> Iterator for HistogramDataPointIter<'a> {
@@ -1066,7 +1157,7 @@ impl<'a> Iterator for HistogramDataPointIter<'a> {
 /// [`ExponentialHistogramDataPointView`] from the merged data points of an
 /// ExponentialHistogram metric data variant.
 pub struct ExpHistogramDataPointIter<'a> {
-    slices: MergedDataPointSlices<'a>,
+    slices: MergedRepeatedFieldIter<'a, ExpHistogramFieldRanges>,
 }
 
 impl<'a> Iterator for ExpHistogramDataPointIter<'a> {
@@ -1083,7 +1174,7 @@ impl<'a> Iterator for ExpHistogramDataPointIter<'a> {
 /// Iterator of SummaryDataPoint - produces implementation of [`SummaryDataPointView`] from the
 /// merged data points of a Summary metric data variant.
 pub struct SummaryDataPointIter<'a> {
-    slices: MergedDataPointSlices<'a>,
+    slices: MergedRepeatedFieldIter<'a, SummaryFieldRanges>,
 }
 
 impl<'a> Iterator for SummaryDataPointIter<'a> {
@@ -1335,37 +1426,32 @@ impl DataView<'_> for RawData<'_> {
     }
 
     fn as_gauge(&self) -> Option<Self::Gauge<'_>> {
-        (self.field_num == METRIC_GAUGE).then_some(RawGauge {
-            metric_buf: self.metric_buf,
-            field_num: self.field_num,
+        (self.field_num == METRIC_GAUGE).then(|| RawGauge {
+            byte_parser: MergedFieldParser::new(self.metric_buf, self.field_num),
         })
     }
 
     fn as_sum(&self) -> Option<Self::Sum<'_>> {
-        (self.field_num == METRIC_SUM).then_some(RawSum {
-            metric_buf: self.metric_buf,
-            field_num: self.field_num,
+        (self.field_num == METRIC_SUM).then(|| RawSum {
+            byte_parser: MergedFieldParser::new(self.metric_buf, self.field_num),
         })
     }
 
     fn as_histogram(&self) -> Option<Self::Histogram<'_>> {
-        (self.field_num == METRIC_HISTOGRAM).then_some(RawHistogram {
-            metric_buf: self.metric_buf,
-            field_num: self.field_num,
+        (self.field_num == METRIC_HISTOGRAM).then(|| RawHistogram {
+            byte_parser: MergedFieldParser::new(self.metric_buf, self.field_num),
         })
     }
 
     fn as_exponential_histogram(&self) -> Option<Self::ExponentialHistogram<'_>> {
-        (self.field_num == METRIC_EXPONENTIAL_HISTOGRAM).then_some(RawExpHistogram {
-            metric_buf: self.metric_buf,
-            field_num: self.field_num,
+        (self.field_num == METRIC_EXPONENTIAL_HISTOGRAM).then(|| RawExpHistogram {
+            byte_parser: MergedFieldParser::new(self.metric_buf, self.field_num),
         })
     }
 
     fn as_summary(&self) -> Option<Self::Summary<'_>> {
-        (self.field_num == METRIC_SUMMARY).then_some(RawSummary {
-            metric_buf: self.metric_buf,
-            field_num: self.field_num,
+        (self.field_num == METRIC_SUMMARY).then(|| RawSummary {
+            byte_parser: MergedFieldParser::new(self.metric_buf, self.field_num),
         })
     }
 }
@@ -1377,13 +1463,13 @@ impl GaugeView for RawGauge<'_> {
         Self: 'dp;
 
     type NumberDataPointIter<'dp>
-        = NumberDataPointIter<'dp>
+        = NumberDataPointIter<'dp, GaugeFieldRanges>
     where
         Self: 'dp;
 
     fn data_points(&self) -> Self::NumberDataPointIter<'_> {
         NumberDataPointIter {
-            slices: MergedDataPointSlices::new(self.metric_buf, self.field_num, GAUGE_DATA_POINTS),
+            slices: self.byte_parser.repeated_field_iter(GAUGE_DATA_POINTS),
         }
     }
 }
@@ -1395,27 +1481,32 @@ impl SumView for RawSum<'_> {
         Self: 'dp;
 
     type NumberDataPointIter<'dp>
-        = NumberDataPointIter<'dp>
+        = NumberDataPointIter<'dp, SumFieldRanges>
     where
         Self: 'dp;
 
     fn aggregation_temporality(&self) -> AggregationTemporality {
-        let val =
-            merged_scalar_varint(self.metric_buf, self.field_num, SUM_AGGREGATION_TEMPORALITY)
-                .unwrap_or_default();
+        let val = self
+            .byte_parser
+            .merged_scalar(SUM_AGGREGATION_TEMPORALITY)
+            .and_then(|slice| read_varint(slice, 0))
+            .map(|(val, _)| val)
+            .unwrap_or_default();
 
         AggregationTemporality::from(val as u32)
     }
 
     fn is_monotonic(&self) -> bool {
-        merged_scalar_varint(self.metric_buf, self.field_num, SUM_IS_MONOTONIC)
-            .map(|val| val != 0)
+        self.byte_parser
+            .merged_scalar(SUM_IS_MONOTONIC)
+            .and_then(|slice| read_varint(slice, 0))
+            .map(|(val, _)| val != 0)
             .unwrap_or_default()
     }
 
     fn data_points(&self) -> Self::NumberDataPointIter<'_> {
         NumberDataPointIter {
-            slices: MergedDataPointSlices::new(self.metric_buf, self.field_num, SUM_DATA_POINTS),
+            slices: self.byte_parser.repeated_field_iter(SUM_DATA_POINTS),
         }
     }
 }
@@ -1431,23 +1522,19 @@ impl HistogramView for RawHistogram<'_> {
         Self: 'dp;
 
     fn aggregation_temporality(&self) -> AggregationTemporality {
-        let val = merged_scalar_varint(
-            self.metric_buf,
-            self.field_num,
-            HISTOGRAM_AGGREGATION_TEMPORALITY,
-        )
-        .unwrap_or_default();
+        let val = self
+            .byte_parser
+            .merged_scalar(HISTOGRAM_AGGREGATION_TEMPORALITY)
+            .and_then(|slice| read_varint(slice, 0))
+            .map(|(val, _)| val)
+            .unwrap_or_default();
 
         AggregationTemporality::from(val as u32)
     }
 
     fn data_points(&self) -> Self::HistogramDataPointIter<'_> {
         HistogramDataPointIter {
-            slices: MergedDataPointSlices::new(
-                self.metric_buf,
-                self.field_num,
-                HISTOGRAM_DATA_POINTS,
-            ),
+            slices: self.byte_parser.repeated_field_iter(HISTOGRAM_DATA_POINTS),
         }
     }
 }
@@ -1464,11 +1551,7 @@ impl SummaryView for RawSummary<'_> {
 
     fn data_points(&self) -> Self::SummaryDataPointIter<'_> {
         SummaryDataPointIter {
-            slices: MergedDataPointSlices::new(
-                self.metric_buf,
-                self.field_num,
-                SUMMARY_DATA_POINTS,
-            ),
+            slices: self.byte_parser.repeated_field_iter(SUMMARY_DATA_POINTS),
         }
     }
 }
@@ -1484,23 +1567,21 @@ impl ExponentialHistogramView for RawExpHistogram<'_> {
         Self: 'edp;
 
     fn aggregation_temporality(&self) -> AggregationTemporality {
-        let val = merged_scalar_varint(
-            self.metric_buf,
-            self.field_num,
-            EXPONENTIAL_HISTOGRAM_AGGREGATION_TEMPORALITY,
-        )
-        .unwrap_or_default();
+        let val = self
+            .byte_parser
+            .merged_scalar(EXPONENTIAL_HISTOGRAM_AGGREGATION_TEMPORALITY)
+            .and_then(|slice| read_varint(slice, 0))
+            .map(|(val, _)| val)
+            .unwrap_or_default();
 
         AggregationTemporality::from(val as u32)
     }
 
     fn data_points(&self) -> Self::ExponentialHistogramDataPointIter<'_> {
         ExpHistogramDataPointIter {
-            slices: MergedDataPointSlices::new(
-                self.metric_buf,
-                self.field_num,
-                EXPONENTIAL_HISTOGRAM_DATA_POINTS,
-            ),
+            slices: self
+                .byte_parser
+                .repeated_field_iter(EXPONENTIAL_HISTOGRAM_DATA_POINTS),
         }
     }
 }
