@@ -332,7 +332,9 @@ impl FieldRanges for SumFieldRanges {
         };
 
         match field_num {
-            SUM_DATA_POINTS if wire_type == wire_types::LEN && self.first_data_point.get().is_none() => {
+            SUM_DATA_POINTS
+                if wire_type == wire_types::LEN && self.first_data_point.get().is_none() =>
+            {
                 self.first_data_point.set(Some(range));
             }
             SUM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
@@ -2377,6 +2379,84 @@ mod test {
             hist.aggregation_temporality(),
             AggregationTemporality::Delta
         );
+    }
+
+    /// Scenario: A caller partially iterates the data points of a repeated Sum variant and
+    /// then reads a singular scalar sub-field whose last-set value lives in a later occurrence.
+    /// Guarantees: Partially consuming data_points does not corrupt the merged scalar result;
+    /// the scalar read resumes the shared parse and still reports the wire-order last value.
+    #[test]
+    fn partial_data_point_walk_preserves_merged_scalar() {
+        // Two Sum occurrences; the winning (last-set) temporality is in the second occurrence,
+        // which a caller only reaches via the scalar read after consuming one data point.
+        let bytes = metric_with_oneof_occurrences(&[
+            sum_occurrence(&[1, 2], AggregationTemporality::Delta as i32, false),
+            sum_occurrence(&[3, 4], AggregationTemporality::Cumulative as i32, true),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let sum = data.as_sum().expect("sum");
+
+        // Consume only the first data point, leaving the merged parse mid-stream.
+        let mut points = sum.data_points();
+        let first = points.next().expect("first data point");
+        assert_eq!(first.value(), Some(Value::Integer(1)));
+        drop(points);
+
+        // The scalar read resumes and reports the last-set value from the second occurrence.
+        assert_eq!(
+            sum.aggregation_temporality(),
+            AggregationTemporality::Cumulative
+        );
+        assert!(sum.is_monotonic());
+
+        // A fresh data_points iterator still yields every merged data point from the start.
+        let values: Vec<_> = sum
+            .data_points()
+            .map(|dp| dp.value().expect("value"))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                Value::Integer(1),
+                Value::Integer(2),
+                Value::Integer(3),
+                Value::Integer(4),
+            ]
+        );
+    }
+
+    /// Scenario: A singular scalar sub-field of the winning variant is read, then the data
+    /// points are iterated, and then the same and sibling scalars are read again.
+    /// Guarantees: Reading a scalar first does not consume or hide any data points, and later
+    /// scalar reads remain correct (the shared field-range cache is primed, not invalidated).
+    #[test]
+    fn scalar_read_before_data_points_does_not_hide_points() {
+        let bytes = metric_with_oneof_occurrences(&[sum_occurrence(
+            &[5, 6, 7],
+            AggregationTemporality::Cumulative as i32,
+            true,
+        )]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let sum = data.as_sum().expect("sum");
+
+        assert_eq!(
+            sum.aggregation_temporality(),
+            AggregationTemporality::Cumulative
+        );
+
+        let values: Vec<_> = sum
+            .data_points()
+            .map(|dp| dp.value().expect("value"))
+            .collect();
+        assert_eq!(
+            values,
+            vec![Value::Integer(5), Value::Integer(6), Value::Integer(7)]
+        );
+
+        // Sibling scalar read after the data-point walk is still correct.
+        assert!(sum.is_monotonic());
     }
 
     /// Scenario: The scalar "value" oneof of a NumberDataPoint is encoded more than once on

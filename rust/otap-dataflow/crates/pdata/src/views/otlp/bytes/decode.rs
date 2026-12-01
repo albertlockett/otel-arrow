@@ -259,37 +259,112 @@ where
     }
 }
 
-/// Shared parsing state for a [`MergedFieldParser`].
+/// A position within a merged parse: a linear walk over the sub-fields of every occurrence of a
+/// single outer field within a buffer.
 ///
-/// In addition to the cursor and field ranges tracked by [`ParserState`], a merged parse needs
-/// to remember where the current occurrence body ends (so it knows when to hop to the next
-/// occurrence of the outer field) and whether the whole buffer has been scanned to the end.
+/// This is a plain value (no interior mutability) so it can be either shared behind a `Cell`
+/// (for the scalar "parse once, resume later" path) or held locally by a repeated-field iterator
+/// (so a fresh iterator always restarts from the beginning, independent of other accessors).
+#[derive(Clone, Copy, Default)]
+struct MergedCursor {
+    /// Absolute position in the buffer of the next sub-field byte to parse.
+    pos: usize,
+
+    /// Absolute end of the occurrence body currently being parsed. `0` means "not yet positioned
+    /// inside an occurrence"; when `pos` reaches it the walk hops to the next occurrence.
+    occurrence_end: usize,
+
+    /// Absolute position from which to resume scanning the buffer for the next occurrence of the
+    /// outer field, so occurrences are found without rescanning from the start.
+    outer_scan_pos: usize,
+}
+
+/// Parse the next sub-field of the merged occurrence stream described by `cursor`, recording its
+/// range in `field_ranges`. Returns `(field_num, wire_type, start, end)`, or `None` at the end of
+/// every occurrence. `cursor` is advanced in place.
+fn merged_advance_one<T: FieldRanges>(
+    buf: &[u8],
+    outer_field: u64,
+    field_ranges: &T,
+    cursor: &mut MergedCursor,
+) -> Option<(u64, u64, usize, usize)> {
+    loop {
+        if cursor.occurrence_end == 0 || cursor.pos >= cursor.occurrence_end {
+            // Current occurrence exhausted (or not yet positioned). Find the next occurrence of
+            // the outer field, scanning from where the outer scan left off.
+            match merged_next_occurrence(buf, outer_field, cursor) {
+                Some((body_start, body_end)) => {
+                    cursor.pos = body_start;
+                    cursor.occurrence_end = body_end;
+                    continue;
+                }
+                None => return None,
+            }
+        }
+
+        let (tag, next_pos) = read_varint(buf, cursor.pos)?;
+        let field = tag >> 3;
+        let wire_type = tag & 7;
+        let (start, end) = field_value_range(buf, wire_type, next_pos)?;
+
+        if end > cursor.occurrence_end {
+            // Malformed: a sub-field runs past the occurrence body. Treat the occurrence as
+            // exhausted so we move on rather than reading foreign bytes.
+            cursor.pos = cursor.occurrence_end;
+            continue;
+        }
+
+        cursor.pos = end;
+        field_ranges.set_field_range(field, wire_type, start, end);
+
+        return Some((field, wire_type, start, end));
+    }
+}
+
+/// Find the body range `(start, end)` of the next occurrence of `outer_field` at or after
+/// `cursor.outer_scan_pos`, advancing `cursor.outer_scan_pos` past it. Returns `None` when no
+/// further occurrence exists.
+fn merged_next_occurrence(
+    buf: &[u8],
+    outer_field: u64,
+    cursor: &mut MergedCursor,
+) -> Option<(usize, usize)> {
+    let mut pos = cursor.outer_scan_pos;
+    while pos < buf.len() {
+        let (tag, next_pos) = read_varint(buf, pos)?;
+        let field = tag >> 3;
+        let wire_type = tag & 7;
+        let (start, end) = field_value_range(buf, wire_type, next_pos)?;
+        pos = end;
+
+        if field == outer_field && wire_type == wire_types::LEN {
+            cursor.outer_scan_pos = end;
+            return Some((start, end));
+        }
+    }
+
+    cursor.outer_scan_pos = buf.len();
+    None
+}
+
+/// Shared scalar-parse state for a [`MergedFieldParser`].
 struct MergedParserState<T> {
-    /// Absolute position in the Metric buffer of the next byte to parse.
-    pos: Cell<usize>,
+    /// Cursor for the shared scalar walk. Singular scalars are read by driving this to the end
+    /// of the stream, so the cache settles on the last occurrence that set each one.
+    scalar_cursor: Cell<MergedCursor>,
 
-    /// Absolute end position of the occurrence body currently being parsed. When `pos` reaches
-    /// this, the parser advances to the next occurrence of the outer field. `0` means "not yet
-    /// positioned inside an occurrence".
-    occurrence_end: Cell<usize>,
-
-    /// Absolute position in the Metric buffer from which to resume the outer-occurrence scan
-    /// (i.e. the byte after the current occurrence body). This lets the parser find the next
-    /// occurrence of the outer field without rescanning from the start of the buffer.
-    outer_scan_pos: Cell<usize>,
-
-    /// Set once the parser has walked every sub-field of every occurrence to the end of the
-    /// buffer. Only once sealed can a singular scalar's cached range be trusted as the merged
-    /// (last-set) value, because an earlier occurrence may be overwritten by a later one.
+    /// Set once the shared scalar walk has reached the end of every occurrence. Only then can a
+    /// singular scalar's cached range be trusted as the merged (last-set) value, because an
+    /// earlier occurrence may be overwritten by a later one.
     sealed: Cell<bool>,
 
-    /// Field ranges hold absolute offsets into the Metric buffer.
+    /// Field ranges hold absolute offsets into the buffer.
     field_ranges: T,
 }
 
 /// `MergedFieldParser` parses the sub-fields of every occurrence of a single length-delimited
 /// outer field (a metric "data" oneof variant) within a Metric buffer, presenting them as one
-/// logical stream of fields that share a single cursor and a single [`FieldRanges`] cache.
+/// logical stream of fields that share a single [`FieldRanges`] cache.
 ///
 /// Protobuf merge semantics require that repeated occurrences of the winning oneof variant are
 /// merged: their repeated `data_points` are concatenated and their singular scalar sub-fields
@@ -297,14 +372,15 @@ struct MergedParserState<T> {
 /// "parse once, in any access order" property of [`ProtoBytesParser`], all accessors of a
 /// variant view share one `MergedFieldParser`:
 ///
-/// - Reading a singular scalar drives the shared cursor forward -- across occurrence boundaries
-///   if needed -- recording every sub-field it passes (so sibling fields are discovered along
-///   the way), overwriting the scalar's cached range on each occurrence, and stopping only at
-///   end-of-buffer. At that point the parse is "sealed" and the cached range is the merged
-///   last-set value. A later read of any scalar already discovered is then O(1).
-/// - Iterating the repeated `data_points` field rides the very same cursor via
-///   [`MergedRepeatedFieldIter`], so a partial data-point walk leaves the cursor mid-buffer and
-///   a subsequent scalar read resumes from there rather than restarting.
+/// - Reading a singular scalar drives a shared cursor forward -- across occurrence boundaries if
+///   needed -- recording every sub-field it passes (so sibling scalars are discovered along the
+///   way), overwriting the scalar's cached range on each occurrence, and stopping only at the end
+///   of the stream. At that point the parse is "sealed" and the cached range is the merged
+///   last-set value, so a later read of any scalar already discovered is O(1).
+/// - Iterating the repeated `data_points` field via [`MergedRepeatedFieldIter`] uses its own
+///   local cursor (so each call restarts from the first data point) while pushing the shared
+///   scalar cursor forward as it goes. A partial data-point walk therefore lets a subsequent
+///   scalar read resume from the furthest point already reached rather than rescanning it.
 ///
 /// The parser performs no heap allocation; all shared state lives behind `Cell`s.
 pub struct MergedFieldParser<'a, T: FieldRanges> {
@@ -314,7 +390,7 @@ pub struct MergedFieldParser<'a, T: FieldRanges> {
     /// Field number of the winning "data" oneof variant whose occurrences are merged.
     outer_field: u64,
 
-    /// Shared cursor, occurrence bookkeeping, seal flag and field ranges.
+    /// Shared scalar cursor, seal flag and field ranges.
     state: Rc<MergedParserState<T>>,
 }
 
@@ -329,100 +405,41 @@ where
             buf,
             outer_field,
             state: Rc::new(MergedParserState {
-                pos: Cell::new(0),
-                occurrence_end: Cell::new(0),
-                outer_scan_pos: Cell::new(0),
+                scalar_cursor: Cell::new(MergedCursor::default()),
                 sealed: Cell::new(false),
                 field_ranges: T::new(),
             }),
         }
     }
 
-    /// Advance the cursor to the next sub-field of the merged occurrence stream, recording its
-    /// range via `set_field_range`. Returns the `(field_num, wire_type, start, end)` of the
-    /// field parsed, or `None` when every occurrence has been exhausted (end of stream).
-    ///
-    /// When the current occurrence body is exhausted, this scans forward from `outer_scan_pos`
-    /// for the next occurrence of `outer_field` and continues inside it. On reaching the end of
-    /// all occurrences the parse is sealed.
-    fn advance_one(&self) -> Option<(u64, u64, usize, usize)> {
-        loop {
-            let pos = self.state.pos.get();
-            let occurrence_end = self.state.occurrence_end.get();
-
-            if occurrence_end == 0 || pos >= occurrence_end {
-                // Current occurrence exhausted (or not yet positioned). Find the next
-                // occurrence of the outer field, scanning from where the outer scan left off.
-                match self.next_occurrence() {
-                    Some((body_start, body_end)) => {
-                        self.state.pos.set(body_start);
-                        self.state.occurrence_end.set(body_end);
-                        continue;
-                    }
-                    None => {
-                        // No more occurrences: the whole stream has been scanned.
-                        self.state.sealed.set(true);
-                        return None;
-                    }
-                }
-            }
-
-            // Parse one sub-field within the current occurrence body.
-            let (tag, next_pos) = read_varint(self.buf, pos)?;
-            let field = tag >> 3;
-            let wire_type = tag & 7;
-            let (start, end) = field_value_range(self.buf, wire_type, next_pos)?;
-
-            if end > occurrence_end {
-                // Malformed: a sub-field runs past the occurrence body. Treat the occurrence as
-                // exhausted so we move on rather than reading foreign bytes.
-                self.state.pos.set(occurrence_end);
-                continue;
-            }
-
-            self.state.pos.set(end);
-            self.state
-                .field_ranges
-                .set_field_range(field, wire_type, start, end);
-
-            return Some((field, wire_type, start, end));
-        }
-    }
-
-    /// Find the body range `(start, end)` of the next occurrence of `outer_field`, advancing
-    /// `outer_scan_pos` past it. Returns `None` when no further occurrence exists.
-    fn next_occurrence(&self) -> Option<(usize, usize)> {
-        let mut pos = self.state.outer_scan_pos.get();
-        while pos < self.buf.len() {
-            let (tag, next_pos) = read_varint(self.buf, pos)?;
-            let field = tag >> 3;
-            let wire_type = tag & 7;
-            let (start, end) = field_value_range(self.buf, wire_type, next_pos)?;
-            pos = end;
-
-            if field == self.outer_field && wire_type == wire_types::LEN {
-                self.state.outer_scan_pos.set(end);
-                return Some((start, end));
-            }
-        }
-
-        self.state.outer_scan_pos.set(self.buf.len());
-        None
+    /// Advance the shared scalar cursor by one sub-field, recording its range. Returns whether a
+    /// field was parsed (`false` at end of stream).
+    fn advance_scalar_cursor(&self) -> bool {
+        let mut cursor = self.state.scalar_cursor.get();
+        let advanced = merged_advance_one(
+            self.buf,
+            self.outer_field,
+            &self.state.field_ranges,
+            &mut cursor,
+        )
+        .is_some();
+        self.state.scalar_cursor.set(cursor);
+        advanced
     }
 
     /// Read a singular scalar sub-field, applying merge semantics across occurrences.
     ///
     /// If the parse is already sealed, the cached range (the last-set value) is returned
-    /// immediately. Otherwise the cursor is driven to the end of the merged stream -- recording
-    /// every sibling field it passes and overwriting the scalar on each occurrence -- so that on
-    /// return the cache holds the wire-order last value. Returns the value's byte slice.
+    /// immediately. Otherwise the shared cursor is driven to the end of the merged stream --
+    /// recording every sibling field it passes and overwriting the scalar on each occurrence --
+    /// so that on return the cache holds the wire-order last value. If a prior data-point walk
+    /// already advanced the shared cursor, this resumes from there rather than restarting.
+    /// Returns the value's byte slice.
     #[must_use]
     pub fn merged_scalar(&self, field_num: u64) -> Option<&'a [u8]> {
-        // Drive the shared cursor to the end so the scalar's cache settles on the last
-        // occurrence that set it. If the cursor was left mid-buffer by a prior data-point walk,
-        // this resumes from there rather than restarting.
         while !self.state.sealed.get() {
-            if self.advance_one().is_none() {
+            if !self.advance_scalar_cursor() {
+                self.state.sealed.set(true);
                 break;
             }
         }
@@ -432,30 +449,34 @@ where
     }
 
     /// Returns an iterator over the body slices of the repeated `field_num` field across all
-    /// occurrences of the outer field, sharing this parser's cursor and field ranges.
+    /// occurrences of the outer field. The iterator keeps its own cursor so each call restarts
+    /// from the first data point, while sharing this parser's field-range cache and pushing its
+    /// shared scalar cursor forward as it advances.
     #[must_use]
     pub fn repeated_field_iter(&self, field_num: u64) -> MergedRepeatedFieldIter<'a, T> {
         MergedRepeatedFieldIter {
-            parser: MergedFieldParser {
-                buf: self.buf,
-                outer_field: self.outer_field,
-                state: self.state.clone(),
-            },
+            buf: self.buf,
+            outer_field: self.outer_field,
+            state: self.state.clone(),
             field_num,
+            cursor: MergedCursor::default(),
         }
     }
 }
 
-/// Iterator over the body slices of a repeated sub-field, concatenated across every occurrence
-/// of the outer field, riding the shared cursor of a [`MergedFieldParser`].
+/// Iterator over the body slices of a repeated sub-field, concatenated across every occurrence of
+/// the outer field.
 ///
-/// Because it advances the same cursor as [`MergedFieldParser::merged_scalar`], a partial walk
-/// (e.g. the caller reads only the first few data points) leaves the cursor mid-stream so a
-/// later scalar read resumes from there. Fields passed while searching for the next data point
-/// are recorded along the way.
+/// It walks with its own local [`MergedCursor`] (so constructing a fresh iterator always restarts
+/// from the first data point, independent of other accessors), but records the fields it passes
+/// in the shared [`FieldRanges`] cache and pushes the parser's shared scalar cursor forward. A
+/// partial walk therefore lets a later scalar read resume from the furthest point reached.
 pub struct MergedRepeatedFieldIter<'a, T: FieldRanges> {
-    parser: MergedFieldParser<'a, T>,
+    buf: &'a [u8],
+    outer_field: u64,
+    state: Rc<MergedParserState<T>>,
     field_num: u64,
+    cursor: MergedCursor,
 }
 
 impl<'a, T> Iterator for MergedRepeatedFieldIter<'a, T>
@@ -466,9 +487,25 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let (field, wire_type, start, end) = self.parser.advance_one()?;
+            let parsed = merged_advance_one(
+                self.buf,
+                self.outer_field,
+                &self.state.field_ranges,
+                &mut self.cursor,
+            );
+
+            // Push the shared scalar cursor forward so a later scalar read can resume from here.
+            let shared = self.state.scalar_cursor.get();
+            if self.cursor.outer_scan_pos > shared.outer_scan_pos
+                || (self.cursor.outer_scan_pos == shared.outer_scan_pos
+                    && self.cursor.pos > shared.pos)
+            {
+                self.state.scalar_cursor.set(self.cursor);
+            }
+
+            let (field, wire_type, start, end) = parsed?;
             if field == self.field_num && wire_type == wire_types::LEN {
-                return Some(&self.parser.buf[start..end]);
+                return Some(&self.buf[start..end]);
             }
         }
     }
