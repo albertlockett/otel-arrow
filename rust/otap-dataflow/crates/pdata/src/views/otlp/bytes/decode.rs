@@ -428,16 +428,16 @@ where
         advanced
     }
 
-    /// Read a singular scalar sub-field, applying merge semantics across occurrences.
+    /// Advance to a singular scalar sub-field and return its value as a byte slice, applying
+    /// merge semantics across occurrences.
     ///
     /// If the parse is already sealed, the cached range (the last-set value) is returned
     /// immediately. Otherwise the shared cursor is driven to the end of the merged stream --
     /// recording every sibling field it passes and overwriting the scalar on each occurrence --
     /// so that on return the cache holds the wire-order last value. If a prior data-point walk
     /// already advanced the shared cursor, this resumes from there rather than restarting.
-    /// Returns the value's byte slice.
     #[must_use]
-    pub fn merged_scalar(&self, field_num: u64) -> Option<&'a [u8]> {
+    pub fn advance_to_find_field(&self, field_num: u64) -> Option<&'a [u8]> {
         while !self.state.sealed.get() {
             if !self.advance_scalar_cursor() {
                 self.state.sealed.set(true);

@@ -1117,7 +1117,7 @@ impl<'a> Iterator for MetricIter<'a> {
 /// `SumFieldRanges`) because it rides the variant view's shared merged cursor so that a partial
 /// walk resumes for later scalar reads.
 pub struct NumberDataPointIter<'a, T: FieldRanges> {
-    slices: MergedRepeatedFieldIter<'a, T>,
+    byte_parser: MergedRepeatedFieldIter<'a, T>,
 }
 
 impl<'a, T> Iterator for NumberDataPointIter<'a, T>
@@ -1137,7 +1137,7 @@ where
 /// Iterator of HistogramDatapoint - produces implementation of [`HistogramDataPointView`]
 /// from the merged data points of a Histogram metric data variant.
 pub struct HistogramDataPointIter<'a> {
-    slices: MergedRepeatedFieldIter<'a, HistogramFieldRanges>,
+    byte_parser: MergedRepeatedFieldIter<'a, HistogramFieldRanges>,
 }
 
 impl<'a> Iterator for HistogramDataPointIter<'a> {
@@ -1155,7 +1155,7 @@ impl<'a> Iterator for HistogramDataPointIter<'a> {
 /// [`ExponentialHistogramDataPointView`] from the merged data points of an
 /// ExponentialHistogram metric data variant.
 pub struct ExpHistogramDataPointIter<'a> {
-    slices: MergedRepeatedFieldIter<'a, ExpHistogramFieldRanges>,
+    byte_parser: MergedRepeatedFieldIter<'a, ExpHistogramFieldRanges>,
 }
 
 impl<'a> Iterator for ExpHistogramDataPointIter<'a> {
@@ -1172,7 +1172,7 @@ impl<'a> Iterator for ExpHistogramDataPointIter<'a> {
 /// Iterator of SummaryDataPoint - produces implementation of [`SummaryDataPointView`] from the
 /// merged data points of a Summary metric data variant.
 pub struct SummaryDataPointIter<'a> {
-    slices: MergedRepeatedFieldIter<'a, SummaryFieldRanges>,
+    byte_parser: MergedRepeatedFieldIter<'a, SummaryFieldRanges>,
 }
 
 impl<'a> Iterator for SummaryDataPointIter<'a> {
@@ -1486,7 +1486,7 @@ impl SumView for RawSum<'_> {
     fn aggregation_temporality(&self) -> AggregationTemporality {
         let val = self
             .byte_parser
-            .merged_scalar(SUM_AGGREGATION_TEMPORALITY)
+            .advance_to_find_field(SUM_AGGREGATION_TEMPORALITY)
             .and_then(|slice| read_varint(slice, 0))
             .map(|(val, _)| val)
             .unwrap_or_default();
@@ -1496,7 +1496,7 @@ impl SumView for RawSum<'_> {
 
     fn is_monotonic(&self) -> bool {
         self.byte_parser
-            .merged_scalar(SUM_IS_MONOTONIC)
+            .advance_to_find_field(SUM_IS_MONOTONIC)
             .and_then(|slice| read_varint(slice, 0))
             .map(|(val, _)| val != 0)
             .unwrap_or_default()
@@ -1522,7 +1522,7 @@ impl HistogramView for RawHistogram<'_> {
     fn aggregation_temporality(&self) -> AggregationTemporality {
         let val = self
             .byte_parser
-            .merged_scalar(HISTOGRAM_AGGREGATION_TEMPORALITY)
+            .advance_to_find_field(HISTOGRAM_AGGREGATION_TEMPORALITY)
             .and_then(|slice| read_varint(slice, 0))
             .map(|(val, _)| val)
             .unwrap_or_default();
@@ -1567,7 +1567,7 @@ impl ExponentialHistogramView for RawExpHistogram<'_> {
     fn aggregation_temporality(&self) -> AggregationTemporality {
         let val = self
             .byte_parser
-            .merged_scalar(EXPONENTIAL_HISTOGRAM_AGGREGATION_TEMPORALITY)
+            .advance_to_find_field(EXPONENTIAL_HISTOGRAM_AGGREGATION_TEMPORALITY)
             .and_then(|slice| read_varint(slice, 0))
             .map(|(val, _)| val)
             .unwrap_or_default();
