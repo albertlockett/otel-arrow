@@ -258,20 +258,21 @@ pub struct RawData<'a> {
     metric_buf: &'a [u8],
 }
 
-/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of a `Gauge`
-/// metric "data" variant, merged across all occurrences of the variant.
-///
-/// A gauge has only the repeated `data_points` field, for which we keep the first offset (the
-/// entry point for the repeated iterator); the merge/concatenation across occurrences is driven
-/// live by the shared [`MergedFieldParser`] cursor.
-#[derive(Default)]
+/// Implementation of [`GaugeView`]
+pub struct RawGauge<'a> {
+    byte_parser: MergedFieldParser<'a, GaugeFieldRanges>,
+}
+
+/// Known field ranges for fields on Gauge messages
 pub struct GaugeFieldRanges {
     first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
 }
 
 impl FieldRanges for GaugeFieldRanges {
     fn new() -> Self {
-        Self::default()
+        Self {
+            first_data_point: Cell::new(None),
+        }
     }
 
     fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
@@ -283,45 +284,51 @@ impl FieldRanges for GaugeFieldRanges {
     }
 
     fn set_field_range(&self, field_num: u64, wire_type: u64, start: usize, end: usize) {
-        let range = match to_nonzero_range(start, end) {
-            Some(range) => range,
-            None => return,
-        };
+        if wire_type == wire_types::LEN {
+            let range = match to_nonzero_range(start, end) {
+                Some(range) => range,
+                None => return,
+            };
 
-        if field_num == GAUGE_DATA_POINTS
-            && wire_type == wire_types::LEN
-            && self.first_data_point.get().is_none()
-        {
-            self.first_data_point.set(Some(range));
+            match field_num {
+                GAUGE_DATA_POINTS if self.first_data_point.get().is_none() => {
+                    self.first_data_point.set(Some(range))
+                }
+                _ => { /* ignore */ }
+            }
         }
     }
 }
 
-/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of a `Sum`
-/// metric "data" variant, merged across all occurrences of the variant.
-///
-/// The repeated `data_points` field keeps its first offset; the singular scalar sub-fields
-/// (`aggregation_temporality`, `is_monotonic`) overwrite on every occurrence so that, once the
-/// parse is sealed, the cached range is the value from the last occurrence that set it.
-#[derive(Default)]
+/// Implementation of [`SumView`] backed by buffer containing proto serialized `Sum` Message
+pub struct RawSum<'a> {
+    byte_parser: MergedFieldParser<'a, SumFieldRanges>,
+}
+
+/// Known field ranges for fields on `Sum` message
 pub struct SumFieldRanges {
-    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
-    aggregation_temporality: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
     is_monotonic: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+    aggregation_temporality: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
 }
 
 impl FieldRanges for SumFieldRanges {
     fn new() -> Self {
-        Self::default()
+        Self {
+            is_monotonic: Cell::new(None),
+            aggregation_temporality: Cell::new(None),
+            first_data_point: Cell::new(None),
+        }
     }
 
     fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
         let range = match field_num {
-            SUM_DATA_POINTS => self.first_data_point.get(),
             SUM_AGGREGATION_TEMPORALITY => self.aggregation_temporality.get(),
             SUM_IS_MONOTONIC => self.is_monotonic.get(),
+            SUM_DATA_POINTS => self.first_data_point.get(),
             _ => return None,
         };
+
         from_option_nonzero_range_to_primitive(range)
     }
 
@@ -332,41 +339,49 @@ impl FieldRanges for SumFieldRanges {
         };
 
         match field_num {
+            SUM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
+                self.aggregation_temporality.set(Some(range))
+            }
+            SUM_IS_MONOTONIC if wire_type == wire_types::VARINT => {
+                self.is_monotonic.set(Some(range))
+            }
             SUM_DATA_POINTS
                 if wire_type == wire_types::LEN && self.first_data_point.get().is_none() =>
             {
-                self.first_data_point.set(Some(range));
-            }
-            SUM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
-                self.aggregation_temporality.set(Some(range));
-            }
-            SUM_IS_MONOTONIC if wire_type == wire_types::VARINT => {
-                self.is_monotonic.set(Some(range));
+                self.first_data_point.set(Some(range))
             }
             _ => { /* ignore */ }
         }
     }
 }
 
-/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of a
-/// `Histogram` metric "data" variant, merged across all occurrences of the variant.
-#[derive(Default)]
+/// Implementation of [`HistogramView`] backed by byte buffer containing proto serialized
+/// `Histogram` message
+pub struct RawHistogram<'a> {
+    byte_parser: MergedFieldParser<'a, HistogramFieldRanges>,
+}
+
+/// Known field ranges for fields on `Histogram` message
 pub struct HistogramFieldRanges {
-    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
     aggregation_temporality: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
 }
 
 impl FieldRanges for HistogramFieldRanges {
     fn new() -> Self {
-        Self::default()
+        Self {
+            aggregation_temporality: Cell::new(None),
+            first_data_point: Cell::new(None),
+        }
     }
 
     fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
         let range = match field_num {
-            HISTOGRAM_DATA_POINTS => self.first_data_point.get(),
             HISTOGRAM_AGGREGATION_TEMPORALITY => self.aggregation_temporality.get(),
+            HISTOGRAM_DATA_POINTS => self.first_data_point.get(),
             _ => return None,
         };
+
         from_option_nonzero_range_to_primitive(range)
     }
 
@@ -377,38 +392,46 @@ impl FieldRanges for HistogramFieldRanges {
         };
 
         match field_num {
+            HISTOGRAM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
+                self.aggregation_temporality.set(Some(range))
+            }
             HISTOGRAM_DATA_POINTS
                 if wire_type == wire_types::LEN && self.first_data_point.get().is_none() =>
             {
-                self.first_data_point.set(Some(range));
-            }
-            HISTOGRAM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
-                self.aggregation_temporality.set(Some(range));
+                self.first_data_point.set(Some(range))
             }
             _ => { /* ignore */ }
         }
     }
 }
 
-/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of an
-/// `ExponentialHistogram` metric "data" variant, merged across all occurrences of the variant.
-#[derive(Default)]
-pub struct ExpHistogramFieldRanges {
-    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+/// Implementation of [`ExponentialHistogramView`] backed by byte buffer containing proto
+/// serialized `ExponentialHistogram` message
+pub struct RawExpHistogram<'a> {
+    byte_parser: MergedFieldParser<'a, ExpHistogramFieldRanges>,
+}
+
+/// Known field ranges for fields on `ExponentialHistogram` message
+struct ExpHistogramFieldRanges {
     aggregation_temporality: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+    first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
 }
 
 impl FieldRanges for ExpHistogramFieldRanges {
     fn new() -> Self {
-        Self::default()
+        Self {
+            aggregation_temporality: Cell::new(None),
+            first_data_point: Cell::new(None),
+        }
     }
 
     fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
         let range = match field_num {
-            EXPONENTIAL_HISTOGRAM_DATA_POINTS => self.first_data_point.get(),
             EXPONENTIAL_HISTOGRAM_AGGREGATION_TEMPORALITY => self.aggregation_temporality.get(),
+            EXPONENTIAL_HISTOGRAM_DATA_POINTS => self.first_data_point.get(),
             _ => return None,
         };
+
         from_option_nonzero_range_to_primitive(range)
     }
 
@@ -419,21 +442,25 @@ impl FieldRanges for ExpHistogramFieldRanges {
         };
 
         match field_num {
+            EXPONENTIAL_HISTOGRAM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
+                self.aggregation_temporality.set(Some(range))
+            }
             EXPONENTIAL_HISTOGRAM_DATA_POINTS
                 if wire_type == wire_types::LEN && self.first_data_point.get().is_none() =>
             {
-                self.first_data_point.set(Some(range));
-            }
-            EXPONENTIAL_HISTOGRAM_AGGREGATION_TEMPORALITY if wire_type == wire_types::VARINT => {
-                self.aggregation_temporality.set(Some(range));
+                self.first_data_point.set(Some(range))
             }
             _ => { /* ignore */ }
         }
     }
 }
 
-/// Known field ranges (absolute offsets into the Metric buffer) for the sub-fields of a
-/// `Summary` metric "data" variant, merged across all occurrences of the variant.
+/// Implementation of [`SummaryView`] backed by byte buffer containing Summary message
+pub struct RawSummary<'a> {
+    byte_parser: MergedFieldParser<'a, SummaryFieldRanges>,
+}
+
+/// Known field ranges on Summary message
 #[derive(Default)]
 pub struct SummaryFieldRanges {
     first_data_point: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
@@ -449,6 +476,7 @@ impl FieldRanges for SummaryFieldRanges {
             SUMMARY_DATA_POINTS => self.first_data_point.get(),
             _ => return None,
         };
+
         from_option_nonzero_range_to_primitive(range)
     }
 
@@ -458,47 +486,15 @@ impl FieldRanges for SummaryFieldRanges {
             None => return,
         };
 
-        if field_num == SUMMARY_DATA_POINTS
-            && wire_type == wire_types::LEN
-            && self.first_data_point.get().is_none()
-        {
-            self.first_data_point.set(Some(range));
+        match field_num {
+            SUMMARY_DATA_POINTS
+                if wire_type == wire_types::LEN && self.first_data_point.get().is_none() =>
+            {
+                self.first_data_point.set(Some(range))
+            }
+            _ => { /* ignore */ }
         }
     }
-}
-
-/// Implementation of [`GaugeView`]
-///
-/// Backed by a [`MergedFieldParser`] over every occurrence of the winning "data" oneof variant
-/// within the Metric buffer, so all occurrences are merged per protobuf semantics while sharing
-/// a single cursor and field-range cache across accessors.
-pub struct RawGauge<'a> {
-    byte_parser: MergedFieldParser<'a, GaugeFieldRanges>,
-}
-
-/// Implementation of [`SumView`] backed by a merged parser over every occurrence of the winning
-/// "data" oneof variant. All occurrences are merged per protobuf semantics.
-pub struct RawSum<'a> {
-    byte_parser: MergedFieldParser<'a, SumFieldRanges>,
-}
-
-/// Implementation of [`HistogramView`] backed by a merged parser over every occurrence of the
-/// winning "data" oneof variant. All occurrences are merged per protobuf semantics.
-pub struct RawHistogram<'a> {
-    byte_parser: MergedFieldParser<'a, HistogramFieldRanges>,
-}
-
-/// Implementation of [`ExponentialHistogramView`] backed by a merged parser over every
-/// occurrence of the winning "data" oneof variant. All occurrences are merged per protobuf
-/// semantics.
-pub struct RawExpHistogram<'a> {
-    byte_parser: MergedFieldParser<'a, ExpHistogramFieldRanges>,
-}
-
-/// Implementation of [`SummaryView`] backed by a merged parser over every occurrence of the
-/// winning "data" oneof variant. All occurrences are merged per protobuf semantics.
-pub struct RawSummary<'a> {
-    byte_parser: MergedFieldParser<'a, SummaryFieldRanges>,
 }
 
 /// Implementation of [`NumberDataPointView`] backed by buffer containing proto serialized

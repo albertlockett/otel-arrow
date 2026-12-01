@@ -279,72 +279,77 @@ struct MergedCursor {
     outer_scan_pos: usize,
 }
 
-/// Parse the next sub-field of the merged occurrence stream described by `cursor`, recording its
-/// range in `field_ranges`. Returns `(field_num, wire_type, start, end)`, or `None` at the end of
-/// every occurrence. `cursor` is advanced in place.
-fn merged_advance_one<T: FieldRanges>(
-    buf: &[u8],
-    outer_field: u64,
-    field_ranges: &T,
-    cursor: &mut MergedCursor,
-) -> Option<(u64, u64, usize, usize)> {
-    loop {
-        if cursor.occurrence_end == 0 || cursor.pos >= cursor.occurrence_end {
-            // Current occurrence exhausted (or not yet positioned). Find the next occurrence of
-            // the outer field, scanning from where the outer scan left off.
-            match merged_next_occurrence(buf, outer_field, cursor) {
-                Some((body_start, body_end)) => {
-                    cursor.pos = body_start;
-                    cursor.occurrence_end = body_end;
-                    continue;
+impl MergedCursor {
+    /// Parse the next sub-field of the merged occurrence stream, recording its range in
+    /// `field_ranges`. Returns `(field_num, wire_type, start, end)`, or `None` at the end of
+    /// every occurrence. The cursor is advanced in place.
+    fn advance_one<T: FieldRanges>(
+        &mut self,
+        buf: &[u8],
+        outer_field: u64,
+        field_ranges: &T,
+    ) -> Option<(u64, u64, usize, usize)> {
+        loop {
+            if self.occurrence_end == 0 || self.pos >= self.occurrence_end {
+                // Current occurrence exhausted (or not yet positioned). Find the next occurrence
+                // of the outer field, scanning from where the outer scan left off.
+                match self.next_occurrence(buf, outer_field) {
+                    Some((body_start, body_end)) => {
+                        self.pos = body_start;
+                        self.occurrence_end = body_end;
+                        continue;
+                    }
+                    None => return None,
                 }
-                None => return None,
+            }
+
+            let (tag, next_pos) = read_varint(buf, self.pos)?;
+            let field = tag >> 3;
+            let wire_type = tag & 7;
+            let (start, end) = field_value_range(buf, wire_type, next_pos)?;
+
+            if end > self.occurrence_end {
+                // Malformed: a sub-field runs past the occurrence body. Treat the occurrence as
+                // exhausted so we move on rather than reading foreign bytes.
+                self.pos = self.occurrence_end;
+                continue;
+            }
+
+            self.pos = end;
+            field_ranges.set_field_range(field, wire_type, start, end);
+
+            return Some((field, wire_type, start, end));
+        }
+    }
+
+    /// Find the body range `(start, end)` of the next occurrence of `outer_field` at or after
+    /// `self.outer_scan_pos`, advancing `self.outer_scan_pos` past it. Returns `None` when no
+    /// further occurrence exists.
+    fn next_occurrence(&mut self, buf: &[u8], outer_field: u64) -> Option<(usize, usize)> {
+        let mut pos = self.outer_scan_pos;
+        while pos < buf.len() {
+            let (tag, next_pos) = read_varint(buf, pos)?;
+            let field = tag >> 3;
+            let wire_type = tag & 7;
+            let (start, end) = field_value_range(buf, wire_type, next_pos)?;
+            pos = end;
+
+            if field == outer_field && wire_type == wire_types::LEN {
+                self.outer_scan_pos = end;
+                return Some((start, end));
             }
         }
 
-        let (tag, next_pos) = read_varint(buf, cursor.pos)?;
-        let field = tag >> 3;
-        let wire_type = tag & 7;
-        let (start, end) = field_value_range(buf, wire_type, next_pos)?;
-
-        if end > cursor.occurrence_end {
-            // Malformed: a sub-field runs past the occurrence body. Treat the occurrence as
-            // exhausted so we move on rather than reading foreign bytes.
-            cursor.pos = cursor.occurrence_end;
-            continue;
-        }
-
-        cursor.pos = end;
-        field_ranges.set_field_range(field, wire_type, start, end);
-
-        return Some((field, wire_type, start, end));
-    }
-}
-
-/// Find the body range `(start, end)` of the next occurrence of `outer_field` at or after
-/// `cursor.outer_scan_pos`, advancing `cursor.outer_scan_pos` past it. Returns `None` when no
-/// further occurrence exists.
-fn merged_next_occurrence(
-    buf: &[u8],
-    outer_field: u64,
-    cursor: &mut MergedCursor,
-) -> Option<(usize, usize)> {
-    let mut pos = cursor.outer_scan_pos;
-    while pos < buf.len() {
-        let (tag, next_pos) = read_varint(buf, pos)?;
-        let field = tag >> 3;
-        let wire_type = tag & 7;
-        let (start, end) = field_value_range(buf, wire_type, next_pos)?;
-        pos = end;
-
-        if field == outer_field && wire_type == wire_types::LEN {
-            cursor.outer_scan_pos = end;
-            return Some((start, end));
-        }
+        self.outer_scan_pos = buf.len();
+        None
     }
 
-    cursor.outer_scan_pos = buf.len();
-    None
+    /// Returns true if `self` has advanced strictly further through the stream than `other`,
+    /// so a shared cursor should be moved forward to it (never backward).
+    fn is_ahead_of(&self, other: &MergedCursor) -> bool {
+        self.outer_scan_pos > other.outer_scan_pos
+            || (self.outer_scan_pos == other.outer_scan_pos && self.pos > other.pos)
+    }
 }
 
 /// Shared scalar-parse state for a [`MergedFieldParser`].
@@ -416,13 +421,9 @@ where
     /// field was parsed (`false` at end of stream).
     fn advance_scalar_cursor(&self) -> bool {
         let mut cursor = self.state.scalar_cursor.get();
-        let advanced = merged_advance_one(
-            self.buf,
-            self.outer_field,
-            &self.state.field_ranges,
-            &mut cursor,
-        )
-        .is_some();
+        let advanced = cursor
+            .advance_one(self.buf, self.outer_field, &self.state.field_ranges)
+            .is_some();
         self.state.scalar_cursor.set(cursor);
         advanced
     }
@@ -487,19 +488,12 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let parsed = merged_advance_one(
-                self.buf,
-                self.outer_field,
-                &self.state.field_ranges,
-                &mut self.cursor,
-            );
+            let parsed =
+                self.cursor
+                    .advance_one(self.buf, self.outer_field, &self.state.field_ranges);
 
             // Push the shared scalar cursor forward so a later scalar read can resume from here.
-            let shared = self.state.scalar_cursor.get();
-            if self.cursor.outer_scan_pos > shared.outer_scan_pos
-                || (self.cursor.outer_scan_pos == shared.outer_scan_pos
-                    && self.cursor.pos > shared.pos)
-            {
+            if self.cursor.is_ahead_of(&self.state.scalar_cursor.get()) {
                 self.state.scalar_cursor.set(self.cursor);
             }
 
