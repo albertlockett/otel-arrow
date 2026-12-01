@@ -170,6 +170,12 @@ where
         }
     }
 
+    /// Returns the buffer containing the serialized proto message being parsed.
+    #[must_use]
+    pub fn buf(&self) -> &'a [u8] {
+        self.buf
+    }
+
     /// Advances the parser to the specified scalar field and returns its value as a byte slice,
     /// if found. Parsing proceeds from the current position in the buffer.
     #[inline]
@@ -215,11 +221,37 @@ where
     /// Advances the parser to find one of the fields specified in the `field_nums` argument.
     /// If found, it returns the byte slice containing the value for this field and the
     /// field number as a tuple.
+    ///
+    /// Protobuf oneof semantics are "last one wins": when more than one member of the oneof
+    /// appears on the wire, the last occurrence in wire order is the effective value. To honor
+    /// this we scan the whole message so the cached range for the oneof reflects the final
+    /// occurrence (the `FieldRanges` implementations for oneof fields overwrite on each
+    /// occurrence), then return whichever member the cache actually holds.
     #[must_use]
     pub fn advance_to_find_oneof(&self, field_nums: &[u64]) -> Option<(&'a [u8], u64)> {
+        // Drive parsing to the end of the buffer so every occurrence of the oneof has been
+        // observed. This guarantees the cached range is the wire-order last occurrence rather
+        // than the first one encountered or the first candidate in `field_nums`.
+        while self.state.pos.get() < self.buf.len() {
+            let pos = self.state.pos.get();
+
+            let (tag, next_pos) = read_varint(self.buf, pos)?;
+            let field = tag >> 3;
+            let wire_type = tag & 7;
+
+            let (start, end) = field_value_range(self.buf, wire_type, next_pos)?;
+            self.state.pos.set(end);
+
+            self.state
+                .field_ranges
+                .set_field_range(field, wire_type, start, end);
+        }
+
+        // Among the candidate members, the cache holds at most one (they share storage in the
+        // `FieldRanges` implementation), and it is the last occurrence seen during the scan.
         for field_num in field_nums {
-            if let Some(buf) = self.advance_to_find_field(*field_num) {
-                return Some((buf, *field_num));
+            if let Some((start, end)) = self.state.field_ranges.get_field_range(*field_num) {
+                return Some((&self.buf[start..end], *field_num));
             }
         }
 
