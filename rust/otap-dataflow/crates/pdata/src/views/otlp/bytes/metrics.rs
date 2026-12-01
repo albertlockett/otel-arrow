@@ -1127,7 +1127,7 @@ where
     type Item = RawNumberDataPoint<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let slice = self.slices.next()?;
+        let slice = self.byte_parser.next()?;
         Some(RawNumberDataPoint {
             byte_parser: ProtoBytesParser::new(slice),
         })
@@ -1144,7 +1144,7 @@ impl<'a> Iterator for HistogramDataPointIter<'a> {
     type Item = RawHistogramDataPoint<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let slice = self.slices.next()?;
+        let slice = self.byte_parser.next()?;
         Some(RawHistogramDataPoint {
             byte_parser: ProtoBytesParser::new(slice),
         })
@@ -1162,7 +1162,7 @@ impl<'a> Iterator for ExpHistogramDataPointIter<'a> {
     type Item = RawExpHistogramDatapoint<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let slice = self.slices.next()?;
+        let slice = self.byte_parser.next()?;
         Some(RawExpHistogramDatapoint {
             byte_parser: ProtoBytesParser::new(slice),
         })
@@ -1179,7 +1179,7 @@ impl<'a> Iterator for SummaryDataPointIter<'a> {
     type Item = RawSummaryDataPoint<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let slice = self.slices.next()?;
+        let slice = self.byte_parser.next()?;
         Some(RawSummaryDataPoint {
             byte_parser: ProtoBytesParser::new(slice),
         })
@@ -1467,7 +1467,7 @@ impl GaugeView for RawGauge<'_> {
 
     fn data_points(&self) -> Self::NumberDataPointIter<'_> {
         NumberDataPointIter {
-            slices: self.byte_parser.repeated_field_iter(GAUGE_DATA_POINTS),
+            byte_parser: self.byte_parser.repeated_field_iter(GAUGE_DATA_POINTS),
         }
     }
 }
@@ -1504,7 +1504,7 @@ impl SumView for RawSum<'_> {
 
     fn data_points(&self) -> Self::NumberDataPointIter<'_> {
         NumberDataPointIter {
-            slices: self.byte_parser.repeated_field_iter(SUM_DATA_POINTS),
+            byte_parser: self.byte_parser.repeated_field_iter(SUM_DATA_POINTS),
         }
     }
 }
@@ -1532,7 +1532,7 @@ impl HistogramView for RawHistogram<'_> {
 
     fn data_points(&self) -> Self::HistogramDataPointIter<'_> {
         HistogramDataPointIter {
-            slices: self.byte_parser.repeated_field_iter(HISTOGRAM_DATA_POINTS),
+            byte_parser: self.byte_parser.repeated_field_iter(HISTOGRAM_DATA_POINTS),
         }
     }
 }
@@ -1549,7 +1549,7 @@ impl SummaryView for RawSummary<'_> {
 
     fn data_points(&self) -> Self::SummaryDataPointIter<'_> {
         SummaryDataPointIter {
-            slices: self.byte_parser.repeated_field_iter(SUMMARY_DATA_POINTS),
+            byte_parser: self.byte_parser.repeated_field_iter(SUMMARY_DATA_POINTS),
         }
     }
 }
@@ -1577,7 +1577,7 @@ impl ExponentialHistogramView for RawExpHistogram<'_> {
 
     fn data_points(&self) -> Self::ExponentialHistogramDataPointIter<'_> {
         ExpHistogramDataPointIter {
-            slices: self
+            byte_parser: self
                 .byte_parser
                 .repeated_field_iter(EXPONENTIAL_HISTOGRAM_DATA_POINTS),
         }
