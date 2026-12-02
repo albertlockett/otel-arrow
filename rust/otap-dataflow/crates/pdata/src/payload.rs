@@ -688,7 +688,7 @@ mod test {
     /// and a variant switch discards the data points of earlier variants.
     #[test]
     fn ill_formed_metric_uses_last_oneof_field() {
-        let specs: [(fn(&mut ProtoBuffer) -> Result<(), EncodeFailure>, usize); 5] = [
+        let specs: [(fn(&mut ProtoBuffer) -> Result<(), EncodeFailure>, usize); 6] = [
             (
                 |proto| {
                     proto_encode_sum(proto)?;
@@ -728,6 +728,17 @@ mod test {
                     proto_encode_gauge(proto)?;
                     proto_encode_summary(proto)?;
                     proto_encode_summary(proto)
+                },
+                4,
+            ),
+            // The winning variant appears before and after a different variant: only the final
+            // contiguous run counts, so the leading gauge is discarded and only the trailing
+            // gauge's 4 points are counted (matching the view's final-run merge).
+            (
+                |proto| {
+                    proto_encode_gauge(proto)?;
+                    proto_encode_sum(proto)?;
+                    proto_encode_gauge(proto)
                 },
                 4,
             ),

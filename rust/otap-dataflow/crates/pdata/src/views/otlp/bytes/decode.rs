@@ -232,14 +232,22 @@ where
         // Drive parsing to the end of the buffer so every occurrence of the oneof has been
         // observed. This guarantees the cached range is the wire-order last occurrence rather
         // than the first one encountered or the first candidate in `field_nums`.
+        //
+        // Malformed trailing framing stops the scan but does not discard what was already
+        // parsed: any valid oneof member seen before the bad bytes stays cached, matching
+        // best-effort decoding where a truncated tail must not void earlier valid fields.
         while self.state.pos.get() < self.buf.len() {
             let pos = self.state.pos.get();
 
-            let (tag, next_pos) = read_varint(self.buf, pos)?;
+            let Some((tag, next_pos)) = read_varint(self.buf, pos) else {
+                break;
+            };
             let field = tag >> 3;
             let wire_type = tag & 7;
 
-            let (start, end) = field_value_range(self.buf, wire_type, next_pos)?;
+            let Some((start, end)) = field_value_range(self.buf, wire_type, next_pos) else {
+                break;
+            };
             self.state.pos.set(end);
 
             self.state
@@ -265,6 +273,12 @@ where
 /// This is a plain value (no interior mutability) so it can be either shared behind a `Cell`
 /// (for the scalar "parse once, resume later" path) or held locally by a repeated-field iterator
 /// (so a fresh iterator always restarts from the beginning, independent of other accessors).
+///
+/// The cursor only ever visits the final contiguous run of the winning variant: it is seeded with
+/// `pos == outer_scan_pos == run_start`, the absolute offset at which that run begins (see
+/// [`MergedFieldParser::final_run_start`]). Everything from `run_start` to the end of the buffer
+/// that belongs to the outer field is the winning variant, so merging that span -- and no earlier
+/// occurrence separated by a different oneof variant -- matches protobuf "last one wins" semantics.
 #[derive(Clone, Copy, Default)]
 struct MergedCursor {
     /// Absolute position in the buffer of the next sub-field byte to parse.
@@ -280,14 +294,30 @@ struct MergedCursor {
 }
 
 impl MergedCursor {
-    /// Parse the next sub-field of the merged occurrence stream, recording its range in
-    /// `field_ranges`. Returns `(field_num, wire_type, start, end)`, or `None` at the end of
-    /// every occurrence. The cursor is advanced in place.
+    /// Create a cursor seeded to begin at `run_start`, the absolute offset of the final run of the
+    /// winning variant. Scanning for occurrences and for sub-fields both start there, so earlier
+    /// occurrences separated from the final run by a different oneof variant are never visited.
+    fn starting_at(run_start: usize) -> Self {
+        Self {
+            pos: 0,
+            occurrence_end: 0,
+            outer_scan_pos: run_start,
+        }
+    }
+
+    /// Parse the next sub-field of the merged occurrence stream. Returns `(field_num, wire_type,
+    /// start, end)`, or `None` at the end of every occurrence. The cursor is advanced in place.
+    ///
+    /// When `record` is true the sub-field's range is written into `field_ranges`. Callers pass
+    /// `false` to avoid clobbering an already-sealed scalar cache: a restarted repeated-field walk
+    /// revisits earlier sub-fields, and recording them would overwrite the merged (last-set)
+    /// scalar values with earlier occurrences.
     fn advance_one<T: FieldRanges>(
         &mut self,
         buf: &[u8],
         outer_field: u64,
         field_ranges: &T,
+        record: bool,
     ) -> Option<(u64, u64, usize, usize)> {
         loop {
             if self.occurrence_end == 0 || self.pos >= self.occurrence_end {
@@ -316,7 +346,9 @@ impl MergedCursor {
             }
 
             self.pos = end;
-            field_ranges.set_field_range(field, wire_type, start, end);
+            if record {
+                field_ranges.set_field_range(field, wire_type, start, end);
+            }
 
             return Some((field, wire_type, start, end));
         }
@@ -395,6 +427,11 @@ pub struct MergedFieldParser<'a, T: FieldRanges> {
     /// Field number of the winning "data" oneof variant whose occurrences are merged.
     outer_field: u64,
 
+    /// Absolute offset in `buf` where the final contiguous run of `outer_field` begins. Only
+    /// occurrences at or after this offset are merged, so earlier occurrences separated from the
+    /// final run by a different oneof variant are ignored (protobuf "last one wins").
+    run_start: usize,
+
     /// Shared scalar cursor, seal flag and field ranges.
     state: Rc<MergedParserState<T>>,
 }
@@ -403,18 +440,69 @@ impl<'a, T> MergedFieldParser<'a, T>
 where
     T: FieldRanges,
 {
-    /// Create a new merged parser over the occurrences of `outer_field` within `buf`.
+    /// Create a new merged parser over the final run of `outer_field` within `buf`.
+    ///
+    /// `sibling_fields` lists the field numbers of the other members of the same oneof. They mark
+    /// run boundaries: an occurrence of any of them resets the run, so only the trailing run of
+    /// `outer_field` (uninterrupted by a different variant) is merged.
     #[must_use]
-    pub fn new(buf: &'a [u8], outer_field: u64) -> Self {
+    pub fn new(buf: &'a [u8], outer_field: u64, sibling_fields: &[u64]) -> Self {
+        let run_start = Self::final_run_start(buf, outer_field, sibling_fields);
         Self {
             buf,
             outer_field,
+            run_start,
             state: Rc::new(MergedParserState {
-                scalar_cursor: Cell::new(MergedCursor::default()),
+                scalar_cursor: Cell::new(MergedCursor::starting_at(run_start)),
                 sealed: Cell::new(false),
                 field_ranges: T::new(),
             }),
         }
+    }
+
+    /// Scan `buf` and return the absolute offset at which the final contiguous run of
+    /// `outer_field` begins, treating any occurrence of a `sibling_fields` member as a run
+    /// boundary.
+    ///
+    /// The run start is the position of the first `outer_field` occurrence in the maximal trailing
+    /// sequence that contains no occurrence of a different oneof member. Non-oneof fields (such as
+    /// `name` or `metadata`) interleaved within the run do not reset it. Malformed framing stops
+    /// the scan: the run computed so far is returned so valid leading data is preserved.
+    fn final_run_start(buf: &[u8], outer_field: u64, sibling_fields: &[u64]) -> usize {
+        let mut pos = 0usize;
+        // Offset of the first outer-field occurrence in the current (possibly growing) run, or
+        // `None` before any occurrence of the outer field has been seen in the current run.
+        let mut run_start: Option<usize> = None;
+
+        while pos < buf.len() {
+            // Remember where this field's tag begins; a run starts at the tag, not the body, so
+            // the cursor seeded from here reads the field tag rather than body bytes.
+            let tag_pos = pos;
+            let Some((tag, next_pos)) = read_varint(buf, pos) else {
+                break;
+            };
+            let field = tag >> 3;
+            let wire_type = tag & 7;
+            let Some((_start, end)) = field_value_range(buf, wire_type, next_pos) else {
+                break;
+            };
+            pos = end;
+
+            if field == outer_field && wire_type == wire_types::LEN {
+                // Extend the current run, starting it if this is its first occurrence.
+                if run_start.is_none() {
+                    run_start = Some(tag_pos);
+                }
+            } else if sibling_fields.contains(&field) {
+                // A different oneof member ends any run in progress; the next outer-field
+                // occurrence will start a fresh run.
+                run_start = None;
+            }
+        }
+
+        // If no outer-field occurrence was seen (should not happen for a resolved variant), start
+        // at the end so the merged stream is empty rather than reparsing from the buffer start.
+        run_start.unwrap_or(buf.len())
     }
 
     /// Advance the shared scalar cursor by one sub-field, recording its range. Returns whether a
@@ -422,7 +510,7 @@ where
     fn advance_scalar_cursor(&self) -> bool {
         let mut cursor = self.state.scalar_cursor.get();
         let advanced = cursor
-            .advance_one(self.buf, self.outer_field, &self.state.field_ranges)
+            .advance_one(self.buf, self.outer_field, &self.state.field_ranges, true)
             .is_some();
         self.state.scalar_cursor.set(cursor);
         advanced
@@ -460,7 +548,7 @@ where
             outer_field: self.outer_field,
             state: self.state.clone(),
             field_num,
-            cursor: MergedCursor::default(),
+            cursor: MergedCursor::starting_at(self.run_start),
         }
     }
 }
@@ -488,12 +576,24 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let parsed =
-                self.cursor
-                    .advance_one(self.buf, self.outer_field, &self.state.field_ranges);
+            // Record sub-field ranges only until the shared scalar parse has sealed. Before
+            // sealing, a data-point walk is still allowed to discover sibling scalars so a later
+            // scalar read can resume. After sealing the cache already holds the merged (last-set)
+            // scalar values, and a restarted walk revisiting earlier occurrences must not overwrite
+            // them with earlier values.
+            let record = !self.state.sealed.get();
+            let parsed = self.cursor.advance_one(
+                self.buf,
+                self.outer_field,
+                &self.state.field_ranges,
+                record,
+            );
 
-            // Push the shared scalar cursor forward so a later scalar read can resume from here.
-            if self.cursor.is_ahead_of(&self.state.scalar_cursor.get()) {
+            // Push the shared scalar cursor forward so a later scalar read can resume from here,
+            // but only while unsealed: once sealed the shared cursor is parked at end of stream and
+            // must not be rewound to this iterator's independent position.
+            if !self.state.sealed.get() && self.cursor.is_ahead_of(&self.state.scalar_cursor.get())
+            {
                 self.state.scalar_cursor.set(self.cursor);
             }
 
