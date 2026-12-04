@@ -1229,7 +1229,7 @@ impl<'a> ExprPlanner<'a> {
             //   produces an error for this case)
             // - when both sides are null we treat want to treat this as equal whereas datafusion
             //   will produce a `null` which may get coerced into false by ScopedExpr.
-            expr = self.compare_using_udf(operator, expr)?;
+            expr = self.compare_using_udf(operator, expr);
         }
 
         Ok(expr)
@@ -1237,24 +1237,25 @@ impl<'a> ExprPlanner<'a> {
 
     /// Switches from using datafusion's BinaryExpr for comparison to a custom scalar UDF wrapping
     /// [`compare`](crate::pipeline::filter::compare::compare)
-    fn compare_using_udf(&self, op: Operator, expr: ScopedExpr) -> Result<ScopedExpr> {
-        fn transform_leaf(eval: LeafEval) -> LeafEval {
+    fn compare_using_udf(&self, op: Operator, expr: ScopedExpr) -> ScopedExpr {
+        // Rewrite a collapsed comparison leaf into the compare UDF, reusing the leaf's projection.
+        fn into_compare_leaf(eval: LeafEval) -> LeafEval {
             match eval {
                 LeafEval::DatafusionExpr {
                     logical_expr: Expr::BinaryExpr(binary_expr),
-                    physical_expr,
                     projection,
                     projection_opts,
                     eval_anyval_as_struct,
                     attr_key_case_sensitive,
                     missing_data_passes,
+                    ..
                 } => LeafEval::DatafusionExpr {
                     logical_expr: CompareFunc::new_expr(
                         *binary_expr.left,
                         binary_expr.op,
                         *binary_expr.right,
                     ),
-                    physical_expr,
+                    physical_expr: None,
                     projection,
                     projection_opts: ProjectionOptions {
                         // the comparison function here handles all null columns
@@ -1269,12 +1270,36 @@ impl<'a> ExprPlanner<'a> {
             }
         }
 
+        // An operand that wraps a column in a scalar function (e.g. `substring(col, ..)`) cannot
+        // share one leaf with the other side: an absent column becomes a `Null` placeholder and
+        // the function would run on it. Pre-split into a join so each operand evaluates in its own
+        // leaf and an absent column reaches `compare` as a `Null` operand after the function, not
+        // before. The join is then wrapped in the compare UDF below like any other.
+        let expr = self.split_function_operand_comparison(op, expr);
+
         match expr {
-            // An operand that wraps a column in a scalar function (e.g. `substring(col, ..)`)
-            // cannot share one leaf with the other side: an absent column becomes a `Null`
-            // placeholder and the function would run on it. Split into a join so each operand
-            // evaluates in its own leaf and an absent column reaches `compare` as a `Null`
-            // operand after the function, not before.
+            ScopedExpr::Eval { scope, eval } => ScopedExpr::Eval {
+                scope,
+                eval: into_compare_leaf(eval),
+            },
+            ScopedExpr::JoinAndEval { children, eval, .. } => ScopedExpr::JoinAndEval {
+                children,
+                default_null_children: true,
+                align_children_to_record: op == Operator::Eq,
+                short_circuit: None,
+                eval: into_compare_leaf(eval),
+            },
+            other => other,
+        }
+    }
+
+    /// If `expr` is a collapsed comparison whose operand wraps a column in a scalar function,
+    /// split it into a `JoinAndEval` with one child per operand so the function never runs on a
+    /// null placeholder for an absent column. Otherwise return `expr` unchanged.
+    fn split_function_operand_comparison(&self, op: Operator, expr: ScopedExpr) -> ScopedExpr {
+        // Only a collapsed comparison with a non-null-tolerant operand needs splitting; anything
+        // else passes through to the normal single-leaf collapse.
+        let (scope, binary_expr) = match expr {
             ScopedExpr::Eval {
                 scope,
                 eval:
@@ -1285,42 +1310,35 @@ impl<'a> ExprPlanner<'a> {
             } if !is_null_tolerant_df_expr(&binary_expr.left)
                 || !is_null_tolerant_df_expr(&binary_expr.right) =>
             {
-                let make_child = |expr: Expr| -> Result<ScopedExpr> {
-                    Ok(ScopedExpr::Eval {
-                        scope: scope.clone(),
-                        eval: LeafEval::new_df_expr_with_key_case(
-                            expr,
-                            false,
-                            self.attr_key_case_sensitive,
-                        )?,
-                    })
-                };
-                Ok(ScopedExpr::JoinAndEval {
-                    children: vec![
-                        make_child(*binary_expr.left)?,
-                        make_child(*binary_expr.right)?,
-                    ],
-                    default_null_children: true,
-                    align_children_to_record: op == Operator::Eq,
-                    short_circuit: None,
-                    eval: LeafEval::new_df_expr(
-                        CompareFunc::new_expr(col(arg_column_name(0)), op, col(arg_column_name(1))),
-                        false,
-                    )?,
-                })
+                (scope, binary_expr)
             }
-            ScopedExpr::Eval { scope, eval } => Ok(ScopedExpr::Eval {
-                scope,
-                eval: transform_leaf(eval),
-            }),
-            ScopedExpr::JoinAndEval { children, eval, .. } => Ok(ScopedExpr::JoinAndEval {
-                children,
-                default_null_children: true,
-                align_children_to_record: op == Operator::Eq,
-                short_circuit: None,
-                eval: transform_leaf(eval),
-            }),
-            other => Ok(other),
+            other => return other,
+        };
+
+        // The operands were already projected as part of this BinaryExpr, so projecting each on
+        // its own cannot fail.
+        let make_child = |expr: Expr| ScopedExpr::Eval {
+            scope: scope.clone(),
+            eval: LeafEval::new_df_expr_with_key_case(expr, false, self.attr_key_case_sensitive)
+                .expect("operand of an already-projected BinaryExpr projects"),
+        };
+        ScopedExpr::JoinAndEval {
+            children: vec![
+                make_child(*binary_expr.left),
+                make_child(*binary_expr.right),
+            ],
+            default_null_children: false,
+            align_children_to_record: false,
+            short_circuit: None,
+            eval: LeafEval::new_df_expr(
+                Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(col(arg_column_name(0))),
+                    op,
+                    Box::new(col(arg_column_name(1))),
+                )),
+                false,
+            )
+            .expect("two-column compare projects"),
         }
     }
 
@@ -2849,18 +2867,14 @@ mod test {
             .unwrap(),
         };
 
-        let two_columns = planner
-            .compare_using_udf(Operator::Eq, collapsed(col("event_name")))
-            .unwrap();
+        let two_columns = planner.compare_using_udf(Operator::Eq, collapsed(col("event_name")));
         assert!(matches!(two_columns, ScopedExpr::Eval { .. }));
 
         let substr = Expr::ScalarFunction(ScalarFunction::new_udf(
             substring(),
             vec![col("event_name"), lit(0i64), lit(1i64)],
         ));
-        let function_wrapped = planner
-            .compare_using_udf(Operator::Eq, collapsed(substr))
-            .unwrap();
+        let function_wrapped = planner.compare_using_udf(Operator::Eq, collapsed(substr));
         assert!(matches!(function_wrapped, ScopedExpr::JoinAndEval { .. }));
     }
 
