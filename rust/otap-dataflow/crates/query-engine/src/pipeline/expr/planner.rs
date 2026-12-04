@@ -1243,19 +1243,19 @@ impl<'a> ExprPlanner<'a> {
             match eval {
                 LeafEval::DatafusionExpr {
                     logical_expr: Expr::BinaryExpr(binary_expr),
+                    physical_expr,
                     projection,
                     projection_opts,
                     eval_anyval_as_struct,
                     attr_key_case_sensitive,
                     missing_data_passes,
-                    ..
                 } => LeafEval::DatafusionExpr {
                     logical_expr: CompareFunc::new_expr(
                         *binary_expr.left,
                         binary_expr.op,
                         *binary_expr.right,
                     ),
-                    physical_expr: None,
+                    physical_expr,
                     projection,
                     projection_opts: ProjectionOptions {
                         // the comparison function here handles all null columns
