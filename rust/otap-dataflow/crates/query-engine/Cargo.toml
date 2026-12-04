@@ -42,6 +42,7 @@ bench = []
 sha1-hash = ["dep:sha1"]
 
 [dev-dependencies]
+caseless = "0.2.2"
 criterion = { workspace = true, features = ["async_tokio"] }
 otel-arrow-contrib-data-engine-kql-parser = { workspace = true }
 otel-arrow-contrib-data-engine-parser-abstractions = { workspace = true }
@@ -84,6 +85,10 @@ harness = false
 
 [[bench]]
 name = "regex_match"
+harness = false
+
+[[bench]]
+name = "case_insensitive_eq"
 harness = false
 
 [lints]
