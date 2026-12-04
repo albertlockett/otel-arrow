@@ -1238,8 +1238,7 @@ impl<'a> ExprPlanner<'a> {
     /// Switches from using datafusion's BinaryExpr for comparison to a custom scalar UDF wrapping
     /// [`compare`](crate::pipeline::filter::compare::compare)
     fn compare_using_udf(&self, op: Operator, expr: ScopedExpr) -> ScopedExpr {
-        // Rewrite a collapsed comparison leaf into the compare UDF, reusing the leaf's projection.
-        fn into_compare_leaf(eval: LeafEval) -> LeafEval {
+        fn transform_leaf(eval: LeafEval) -> LeafEval {
             match eval {
                 LeafEval::DatafusionExpr {
                     logical_expr: Expr::BinaryExpr(binary_expr),
@@ -1280,14 +1279,14 @@ impl<'a> ExprPlanner<'a> {
         match expr {
             ScopedExpr::Eval { scope, eval } => ScopedExpr::Eval {
                 scope,
-                eval: into_compare_leaf(eval),
+                eval: transform_leaf(eval),
             },
             ScopedExpr::JoinAndEval { children, eval, .. } => ScopedExpr::JoinAndEval {
                 children,
                 default_null_children: true,
                 align_children_to_record: op == Operator::Eq,
                 short_circuit: None,
-                eval: into_compare_leaf(eval),
+                eval: transform_leaf(eval),
             },
             other => other,
         }
