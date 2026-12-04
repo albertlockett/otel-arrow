@@ -66,6 +66,7 @@ mod bitmap;
 pub(crate) mod eval;
 pub(crate) mod join;
 pub(crate) mod planner;
+mod tree_node;
 pub(crate) mod types;
 
 pub(crate) const VALUE_COLUMN_NAME: &str = "value";
