@@ -1271,11 +1271,43 @@ impl<'a> ExprPlanner<'a> {
 
         match expr {
             // An operand that wraps a column in a scalar function (e.g. `substring(col, ..)`)
-            // cannot share one leaf: an absent column becomes a `Null` placeholder and the
-            // function would run on it. Split into a join so the absent column reaches `compare`
-            // as a `Null` operand after the function, not before.
-            ScopedExpr::Eval { scope, eval } if comparison_leaf_needs_split(&eval) => {
-                self.split_comparison_into_join(op, scope, eval)
+            // cannot share one leaf with the other side: an absent column becomes a `Null`
+            // placeholder and the function would run on it. Split into a join so each operand
+            // evaluates in its own leaf and an absent column reaches `compare` as a `Null`
+            // operand after the function, not before.
+            ScopedExpr::Eval {
+                scope,
+                eval:
+                    LeafEval::DatafusionExpr {
+                        logical_expr: Expr::BinaryExpr(binary_expr),
+                        ..
+                    },
+            } if !is_null_tolerant_df_expr(&binary_expr.left)
+                || !is_null_tolerant_df_expr(&binary_expr.right) =>
+            {
+                let make_child = |expr: Expr| -> Result<ScopedExpr> {
+                    Ok(ScopedExpr::Eval {
+                        scope: scope.clone(),
+                        eval: LeafEval::new_df_expr_with_key_case(
+                            expr,
+                            false,
+                            self.attr_key_case_sensitive,
+                        )?,
+                    })
+                };
+                Ok(ScopedExpr::JoinAndEval {
+                    children: vec![
+                        make_child(*binary_expr.left)?,
+                        make_child(*binary_expr.right)?,
+                    ],
+                    default_null_children: true,
+                    align_children_to_record: op == Operator::Eq,
+                    short_circuit: None,
+                    eval: LeafEval::new_df_expr(
+                        CompareFunc::new_expr(col(arg_column_name(0)), op, col(arg_column_name(1))),
+                        false,
+                    )?,
+                })
             }
             ScopedExpr::Eval { scope, eval } => Ok(ScopedExpr::Eval {
                 scope,
@@ -1290,48 +1322,6 @@ impl<'a> ExprPlanner<'a> {
             }),
             other => Ok(other),
         }
-    }
-
-    /// Split a collapsed comparison leaf into a `JoinAndEval`: each operand becomes its own child
-    /// in `scope`, and the join compares the aligned child columns via `compare`.
-    fn split_comparison_into_join(
-        &self,
-        op: Operator,
-        scope: DataScope,
-        eval: LeafEval,
-    ) -> Result<ScopedExpr> {
-        let LeafEval::DatafusionExpr {
-            logical_expr: Expr::BinaryExpr(binary_expr),
-            ..
-        } = eval
-        else {
-            unreachable!("comparison_leaf_needs_split guarantees a BinaryExpr leaf");
-        };
-
-        let make_child = |expr: Expr| -> Result<ScopedExpr> {
-            Ok(ScopedExpr::Eval {
-                scope: scope.clone(),
-                eval: LeafEval::new_df_expr_with_key_case(
-                    expr,
-                    false,
-                    self.attr_key_case_sensitive,
-                )?,
-            })
-        };
-
-        Ok(ScopedExpr::JoinAndEval {
-            children: vec![
-                make_child(*binary_expr.left)?,
-                make_child(*binary_expr.right)?,
-            ],
-            default_null_children: true,
-            align_children_to_record: op == Operator::Eq,
-            short_circuit: None,
-            eval: LeafEval::new_df_expr(
-                CompareFunc::new_expr(col(arg_column_name(0)), op, col(arg_column_name(1))),
-                false,
-            )?,
-        })
     }
 
     /// Plan a null comparison: `<value_expr> == null`.
@@ -2332,19 +2322,6 @@ fn is_literal_eval(plan: &PlannedOp) -> bool {
     )
 }
 
-/// Whether a collapsed comparison leaf has a `BinaryExpr` operand that wraps a column in a scalar
-/// function, which must not run on a `Null` placeholder for an absent column.
-fn comparison_leaf_needs_split(eval: &LeafEval) -> bool {
-    let LeafEval::DatafusionExpr {
-        logical_expr: Expr::BinaryExpr(binary_expr),
-        ..
-    } = eval
-    else {
-        return false;
-    };
-    !is_null_tolerant_df_expr(&binary_expr.left) || !is_null_tolerant_df_expr(&binary_expr.right)
-}
-
 /// Whether a comparison operand tolerates a `Null` placeholder standing in for an absent column:
 /// a bare column, literal, cast, or struct field access (a `GetFieldFunc` call). Any other scalar
 /// function (e.g. `substring`) does not, since it would run on the `Null`.
@@ -2849,35 +2826,42 @@ mod test {
         assert!(!is_null_tolerant_df_expr(&substr));
     }
 
-    /// Scenario: a collapsed comparison leaf is checked for whether it must split into a join.
+    /// Scenario: `compare_using_udf` turns a collapsed comparison `Eval` into the compare UDF.
     /// Guarantees: a two-column comparison stays a single `Eval` (no join overhead), while a
-    /// comparison with a function-wrapped operand is split.
+    /// comparison with a function-wrapped operand is split into a `JoinAndEval`.
     #[test]
-    fn test_comparison_leaf_needs_split() {
-        let two_columns = LeafEval::new_df_expr(
-            Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(col("event_name")),
-                Operator::Eq,
-                Box::new(col("severity_text")),
-            )),
+    fn test_compare_using_udf_splits_function_operand() {
+        let planner = make_expr_planner(
             false,
-        )
-        .unwrap();
-        assert!(!comparison_leaf_needs_split(&two_columns));
+            RecordType::Signal(SignalContext::Single(SignalKind::Logs)),
+        );
 
-        let function_wrapped = LeafEval::new_df_expr(
-            Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(Expr::ScalarFunction(ScalarFunction::new_udf(
-                    substring(),
-                    vec![col("event_name"), lit(0i64), lit(1i64)],
-                ))),
-                Operator::Eq,
-                Box::new(col("severity_text")),
-            )),
-            false,
-        )
-        .unwrap();
-        assert!(comparison_leaf_needs_split(&function_wrapped));
+        let collapsed = |left: Expr| ScopedExpr::Eval {
+            scope: DataScope::Record(RecordScope::Signal),
+            eval: LeafEval::new_df_expr(
+                Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(left),
+                    Operator::Eq,
+                    Box::new(col("severity_text")),
+                )),
+                false,
+            )
+            .unwrap(),
+        };
+
+        let two_columns = planner
+            .compare_using_udf(Operator::Eq, collapsed(col("event_name")))
+            .unwrap();
+        assert!(matches!(two_columns, ScopedExpr::Eval { .. }));
+
+        let substr = Expr::ScalarFunction(ScalarFunction::new_udf(
+            substring(),
+            vec![col("event_name"), lit(0i64), lit(1i64)],
+        ));
+        let function_wrapped = planner
+            .compare_using_udf(Operator::Eq, collapsed(substr))
+            .unwrap();
+        assert!(matches!(function_wrapped, ScopedExpr::JoinAndEval { .. }));
     }
 
     #[test]
