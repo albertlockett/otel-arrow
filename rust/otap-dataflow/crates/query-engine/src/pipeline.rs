@@ -29,7 +29,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::pipeline::conditional::{ConditionalPipelineStage, ConditionalPipelineStageBranch};
 use crate::pipeline::expr::{DataScope, LeafEval, RecordScope, ScopedExpr};
-use crate::pipeline::planner::{PipelinePlanner, RecordType};
+use crate::pipeline::planner::PipelinePlanner;
 use crate::pipeline::state::ExecutionState;
 use crate::table::RecordBatchPartitionStream;
 
@@ -38,21 +38,22 @@ mod assign;
 mod attributes;
 mod concat;
 mod conditional;
-pub(crate) mod expr;
+pub mod expr;
 mod filter;
 mod fork;
 mod functions;
-pub(crate) mod id_mask;
+pub mod id_mask;
 mod planner;
 mod project;
 mod scale_metric;
 
 pub mod partition;
+pub mod plan_expr;
 pub mod routing;
 pub mod state;
 
 // Re-export planner types that callers need for configuring pipeline options.
-pub use planner::{MetricTypeContext, SignalContext, SignalKind};
+pub use planner::{AttributesIdentifier, MetricTypeContext, RecordType, SignalContext, SignalKind};
 
 #[cfg(feature = "bench")]
 #[doc(hidden)]

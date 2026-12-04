@@ -14,8 +14,8 @@ use otel_arrow_dfe_pdata::otap::filter::{IdBitmap, IdBitmapPool};
 /// For example it can be used as the return type from filtering attributes to represent
 /// values from the parent_id column matched some filter that was applied.
 #[derive(Debug, PartialEq)]
-pub(crate) enum IdMask {
-    // All IDs are selected
+pub enum IdMask {
+    /// All IDs are selected
     All,
 
     /// None of the IDs are selected
@@ -29,8 +29,9 @@ pub(crate) enum IdMask {
 }
 
 impl IdMask {
-    #[allow(dead_code)] // used by the execute_as_id_mask path in bitmap.rs
-    pub(crate) fn contains(&self, id: u32) -> bool {
+    /// Returns true if the given ID is selected by this mask.
+    #[must_use]
+    pub fn contains(&self, id: u32) -> bool {
         match self {
             Self::All => true,
             Self::None => false,

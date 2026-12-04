@@ -14,7 +14,7 @@
 //! There is an additional layer of abstraction in the expression tree containing these datafusion
 //! logical/physical expressions. This is necessary because typically with datafusion expression
 //! evaluation, there would be a single [`RecordBatch`] as input and a single expression
-//! tree which produces the resulting [`ColumnValue`]. However, in the OTAP data-model, not all
+//! tree which produces the resulting [`ColumnarValue`]. However, in the OTAP data-model, not all
 //! data is in one [`RecordBatch`].
 //!
 //! For this reason, sections of the expression tree are grouped in higher level tree nodes,
@@ -61,11 +61,11 @@ use crate::pipeline::expr::eval::EvalContext;
 use crate::pipeline::planner::{AttributesIdentifier, ColumnAccessor, RecordType};
 use crate::pipeline::project::{Projection, ProjectionOptions};
 
-mod batch;
-mod bitmap;
-pub(crate) mod eval;
+pub mod batch;
+pub mod bitmap;
+pub mod eval;
 pub(crate) mod join;
-pub(crate) mod planner;
+pub mod planner;
 mod tree_node;
 pub(crate) mod types;
 
@@ -83,7 +83,7 @@ pub(crate) fn arg_column_name(index: usize) -> String {
 /// Identifies the scope of data when an expression is evaluating on an element of the stream of
 /// the records.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum RecordScope {
+pub enum RecordScope {
     /// The Root OTAP [`RecordBatch`] (Log, Metric, Span)
     Signal,
 
@@ -101,8 +101,10 @@ pub enum ChildRecordKind {
 
 /// Identifies which root-level parent struct column a [`DataScope::RootParent`] belongs to.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RootParentStruct {
+pub enum RootParentStruct {
+    /// The root-level `resource` struct column.
     Resource,
+    /// The root-level `scope` struct column.
     Scope,
 }
 
@@ -113,7 +115,7 @@ pub(crate) enum RootParentStruct {
 /// the record batch, and which rows may have been selected from it.
 ///
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DataScope {
+pub enum DataScope {
     /// Main telemetry batch (e.g., Logs with columns like severity_number, severity_text)
     Record(RecordScope),
 
@@ -190,10 +192,13 @@ impl DataScope {
     }
 
     /// Returns true if this scope represents a static scalar value.
+    #[must_use]
     pub fn is_scalar(&self) -> bool {
         *self == Self::StaticScalar
     }
 
+    /// Derives the [`DataScope`] for a direct column reference on the given root record type.
+    #[must_use]
     pub fn from_record_column(column: &ColumnAccessor, record_type: &RecordType) -> Self {
         match column {
             ColumnAccessor::ColumnName(_) => match record_type {
@@ -223,7 +228,7 @@ impl DataScope {
 /// evaluation based on the results of one side of the expression, which may avoid costly and
 /// unnecessary evaluation of the other-side
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ShortCircuitStrategy {
+pub enum ShortCircuitStrategy {
     /// AND semantics: short-circuit to all-false when any child evaluates to all-false
     And,
 
@@ -348,13 +353,18 @@ impl ShortCircuitStrategy {
 /// The dual-mode design allows chains of boolean operations to stay in ID bitmap space without
 /// materializing intermediate arrays.
 #[derive(Debug)]
-pub(crate) enum ScopedExpr {
+pub enum ScopedExpr {
     /// Leaf: evaluate an expression on a specific data scope (RecordBatch).
     ///
     /// For `LeafEval::DatafusionExpr`, this reads from the scope's RecordBatch and evaluates a
     /// DataFusion expression. For `LeafEval::BatchPredicate`, the scope is conventionally
     /// `Root` since the result applies to root rows.
-    Eval { scope: DataScope, eval: LeafEval },
+    Eval {
+        /// The data scope (RecordBatch) this leaf reads from.
+        scope: DataScope,
+        /// The evaluation to perform on that scope.
+        eval: LeafEval,
+    },
 
     /// Join N children by materializing their results into a single RecordBatch (aligned
     /// by ID columns), then evaluate a DataFusion expression on the joined result.
@@ -362,7 +372,9 @@ pub(crate) enum ScopedExpr {
     /// Used for cross-scope arithmetic, cross-scope comparisons, and multi-arg function
     /// calls where arguments come from different scopes.
     JoinAndEval {
+        /// Child expressions whose results are joined into a single RecordBatch.
         children: Vec<ScopedExpr>,
+        /// The evaluation to perform on the joined RecordBatch.
         eval: LeafEval,
 
         /// Whether to produce a null placeholder when some child evaluates to `None`, likely due
@@ -400,39 +412,30 @@ pub(crate) enum ScopedExpr {
     /// Negate a boolean-producing child via IdMask bitmap inversion (NOT).
     BitmapNot(Box<ScopedExpr>),
 
-    /// Extensibility escape hatch: a node whose behavior is supplied by a trait object
-    /// rather than a fixed variant.
+    /// A node whose behavior is supplied by a [`ScopedExprExt`] trait object.
     ///
-    /// Unlike the other variants, which are a closed set the planner and evaluator match on
-    /// exhaustively, a `Custom` node delegates its evaluation and scope resolution to a
-    /// [`ScopedExprExt`] implementation. This lets out-of-tree tooling (behind the
-    /// `visualizer` feature) wrap any subtree in a decorator -- for example to observe
-    /// per-node runtime results during a real top-down evaluation -- without adding a bespoke
-    /// hook to the hot evaluation paths.
+    /// A `Custom` node delegates its evaluation and scope resolution to the trait
+    /// implementation, letting out-of-tree tooling wrap any subtree in a decorator -- for
+    /// example to observe per-node runtime results during a real evaluation.
     ///
     /// `Custom` nodes are only ever introduced *after* planning and validation, by code that
     /// transforms an already-planned tree. The planner never produces one, so planning and
     /// validation code paths treat it as unreachable.
     ///
-    // The only constructor lives in feature-gated tooling (the `visualizer` module), so the
-    // default build sees this variant as unconstructed. That is expected: it is a deliberate,
-    // always-present extensibility point, not dead code.
+    // This crate never constructs a `Custom` node; only external callers (via the public
+    // `ScopedExprExt` surface) do. That is expected: it is a deliberate, always-present
+    // extensibility point, not dead code.
     #[allow(dead_code)]
     Custom(Box<dyn ScopedExprExt>),
 }
 
 /// Behavior for a [`ScopedExpr::Custom`] node.
 ///
-/// A `Custom` node forwards the runtime surface of a `ScopedExpr` -- the two execution modes
-/// and effective-scope resolution -- to an implementation of this trait, and exposes its
-/// wrapped child nodes for traversal. This is the extensibility counterpart to the
-/// dynamic-dispatch node types elsewhere in the stack (`PipelineStage`, DataFusion's
-/// `LogicalPlan`/`ExecutionPlan`), applied to the otherwise-closed `ScopedExpr` enum.
-///
-/// The surface is intentionally minimal: only the methods actually exercised when a `Custom`
-/// node participates in a real evaluation are present. Planning- and validation-time code
-/// never encounters a `Custom` node, so those methods are deliberately absent here.
-pub(crate) trait ScopedExprExt: std::fmt::Debug {
+/// Forwards the runtime surface of a `ScopedExpr` -- the two execution modes and
+/// effective-scope resolution -- to the implementation, and exposes the wrapped child nodes
+/// for traversal. The surface is only the runtime methods: a `Custom` node exists only after
+/// planning, so planning and validation never call it.
+pub trait ScopedExprExt: std::fmt::Debug {
     /// Delegate for [`ScopedExpr::execute_as_value`].
     fn execute_as_value(
         &mut self,
@@ -460,7 +463,7 @@ pub(crate) trait ScopedExprExt: std::fmt::Debug {
 ///
 /// This is the result type for [`ScopedExpr::execute_as_value`].
 #[derive(Debug)]
-pub(crate) struct ScopedValue {
+pub struct ScopedValue {
     /// The computed values, either a columnar array or a scalar.
     pub values: ColumnarValue,
 
@@ -478,6 +481,7 @@ pub(crate) struct ScopedValue {
 
 impl ScopedValue {
     /// Create a new `ScopedValue` by extracting ID columns from the source `RecordBatch`.
+    #[must_use]
     pub fn new(values: ColumnarValue, scope: DataScope, source_rb: &RecordBatch) -> Self {
         Self {
             values,
@@ -489,6 +493,7 @@ impl ScopedValue {
 
     /// Create a `ScopedValue` representing a scalar result (e.g., from a static literal
     /// or a batch predicate).
+    #[must_use]
     pub fn new_scalar(scalar_value: ScalarValue) -> Self {
         Self {
             values: ColumnarValue::Scalar(scalar_value),
@@ -502,7 +507,7 @@ impl ScopedValue {
 /// Expression evaluation performed at the root of the `ScopedExpr` expression tree, e.g. where
 /// the node type will be `Eval` or `JoinAndEval`.
 #[derive(Debug)]
-pub(crate) enum LeafEval {
+pub enum LeafEval {
     /// A standard DataFusion expression, evaluated on the RecordBatch identified by the
     /// enclosing node's scope.
     ///

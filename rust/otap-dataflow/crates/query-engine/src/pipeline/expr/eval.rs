@@ -57,7 +57,7 @@ use crate::pipeline::state::ExecutionState;
 use otel_arrow_dfe_pdata::otap::filter::IdBitmapPool;
 
 /// Context for evaluating [`ScopedExpr`]
-pub(crate) struct EvalContext<'a> {
+pub struct EvalContext<'a> {
     /// When evaluating a [`ScopedExpr`] and encountering a data scope identifying the source
     /// as a metric data point, this will be used to determine which record batch is that which
     /// should be used.
@@ -71,6 +71,8 @@ pub(crate) struct EvalContext<'a> {
 }
 
 impl<'a> EvalContext<'a> {
+    /// Creates a context that evaluates against the root (signal) record batch.
+    #[must_use]
     pub fn new(session_ctx: &'a SessionContext, exec_state: &'a ExecutionState) -> Self {
         Self {
             data_point_type: None,
@@ -79,6 +81,9 @@ impl<'a> EvalContext<'a> {
         }
     }
 
+    /// Creates a context that evaluates against a metric data points record batch of the given
+    /// type rather than the root batch.
+    #[must_use]
     pub fn new_for_metrics_data_points(
         data_point_type: MetricDataPointType,
         session_ctx: &'a SessionContext,
@@ -112,10 +117,13 @@ impl<'a> EvalContext<'a> {
     }
 
     /// return the data_point_type
+    #[must_use]
     pub fn data_point_type(&self) -> Option<&MetricDataPointType> {
         self.data_point_type.as_ref()
     }
 
+    /// Returns the execution state carried by this context.
+    #[must_use]
     pub fn state(&'a self) -> &'a ExecutionState {
         self.exec_state
     }
@@ -129,7 +137,7 @@ impl ScopedExpr {
     ///
     /// Primarily used when the consumer needs actual values -- e.g., for assignment to a column,
     /// as input to arithmetic, or as an argument to a function call.
-    pub(crate) fn execute_as_value(
+    pub fn execute_as_value(
         &mut self,
         otap_batch: &OtapArrowRecords,
         eval_ctx: &EvalContext<'_>,

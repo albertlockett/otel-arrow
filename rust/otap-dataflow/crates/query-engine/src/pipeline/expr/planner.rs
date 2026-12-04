@@ -2148,10 +2148,7 @@ impl ScopedExpr {
     ///
     /// # Arguments
     /// - `record_type` - the root record type for which the expression would be evaluated.
-    pub(crate) fn effective_value_scope(
-        &self,
-        record_type: &RecordType,
-    ) -> Result<Cow<'_, DataScope>> {
+    pub fn effective_value_scope(&self, record_type: &RecordType) -> Result<Cow<'_, DataScope>> {
         match self {
             Self::Eval { scope, .. } => Ok(Cow::Borrowed(scope)),
             Self::JoinAndEval {
