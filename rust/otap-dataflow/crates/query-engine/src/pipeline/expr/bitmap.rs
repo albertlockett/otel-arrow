@@ -107,6 +107,7 @@ impl ScopedExpr {
                     scope: child_result.scope,
                 })
             }
+            Self::Custom(ext) => ext.execute_as_id_mask(otap_batch, eval_ctx, pool),
         }
     }
 }
