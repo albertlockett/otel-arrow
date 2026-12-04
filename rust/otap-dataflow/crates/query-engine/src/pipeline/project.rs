@@ -111,7 +111,7 @@ impl Projection {
         self.project_with_options(projection_cols, options)
     }
 
-    pub fn project_with_options<T: Into<ProjectionColumns>>(
+    pub(crate) fn project_with_options<T: Into<ProjectionColumns>>(
         &self,
         input: T,
         options: &ProjectionOptions,

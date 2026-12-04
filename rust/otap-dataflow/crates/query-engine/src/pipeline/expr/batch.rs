@@ -20,7 +20,7 @@ pub(crate) mod metadata;
 /// An evaluation of a property of the entire `OtapArrowRecords` batch.
 ///
 /// Results are uniform across all rows, so the evaluation produces a [`ScalarValue`].
-pub(crate) trait BatchEval: std::fmt::Debug {
+pub trait BatchEval: std::fmt::Debug {
     /// Evaluate against the entire batch.
     fn evaluate(
         &self,

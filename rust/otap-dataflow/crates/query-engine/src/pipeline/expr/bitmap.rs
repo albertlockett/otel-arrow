@@ -25,9 +25,15 @@ use crate::pipeline::id_mask::IdMask;
 use super::eval::{eval_datafusion_expr_value, invert_id_mask, join_and_eval_value};
 use super::{LeafEval, ScopedExpr, ScopedValue, ShortCircuitStrategy};
 
+/// An [`IdMask`] together with the [`DataScope`] its IDs belong to.
+///
+/// This is the result type for [`ScopedExpr::execute_as_id_mask`].
 #[derive(Debug)]
 pub struct ScopedIdMask {
+    /// Which scope the masked IDs come from. `None` for scope-less results such as
+    /// batch-level predicates.
     pub scope: Option<DataScope>,
+    /// The set of selected IDs.
     pub mask: IdMask,
 }
 
@@ -36,8 +42,7 @@ impl ScopedExpr {
     ///
     /// Used when the consumer only needs membership information -- e.g., for row filtering,
     /// or as input to a boolean combination (`BitmapAnd`/`BitmapOr`/`BitmapNot`).
-    #[allow(dead_code)]
-    pub(crate) fn execute_as_id_mask(
+    pub fn execute_as_id_mask(
         &mut self,
         otap_batch: &OtapArrowRecords,
         eval_ctx: &EvalContext<'_>,
@@ -112,7 +117,10 @@ impl ScopedExpr {
     }
 }
 
-pub fn combine_scope(left: Option<DataScope>, right: Option<DataScope>) -> Option<DataScope> {
+pub(crate) fn combine_scope(
+    left: Option<DataScope>,
+    right: Option<DataScope>,
+) -> Option<DataScope> {
     if left.is_none() {
         return right;
     }

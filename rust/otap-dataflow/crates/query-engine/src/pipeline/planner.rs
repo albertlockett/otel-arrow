@@ -190,15 +190,20 @@ pub enum RecordType {
 }
 
 impl RecordType {
+    /// Returns true if this is the attributes record type.
+    #[must_use]
     pub fn is_attribute(&self) -> bool {
         matches!(self, Self::Attributes)
     }
 
+    /// Returns true if this is a metric data point record type.
+    #[must_use]
     pub fn is_data_point(&self) -> bool {
         matches!(self, Self::DataPoint(_))
     }
 
     /// Returns a reference to the signal context, if this is a Signal record type.
+    #[must_use]
     pub fn signal_context(&self) -> Option<&SignalContext> {
         match self {
             Self::Signal(ctx) => Some(ctx),
