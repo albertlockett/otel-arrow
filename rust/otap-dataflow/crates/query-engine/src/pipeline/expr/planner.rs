@@ -2030,6 +2030,11 @@ impl<'a> ExprPlanner<'a> {
             ScopedExpr::Eval { eval, .. } | ScopedExpr::JoinAndEval { eval, .. } => {
                 cast_leaf_eval(eval, arrow_type)?;
             }
+            ScopedExpr::Custom(_) => {
+                // The planner never constructs a `Custom` node; it is only introduced after
+                // planning by out-of-tree tooling transforming an already-planned tree.
+                unreachable!("planner does not produce ScopedExpr::Custom nodes")
+            }
         }
 
         Ok(source)
@@ -2224,6 +2229,7 @@ impl ScopedExpr {
                 };
                 Ok(Cow::Owned(DataScope::Record(record_scope)))
             }
+            Self::Custom(ext) => ext.effective_value_scope(record_type),
         }
     }
 

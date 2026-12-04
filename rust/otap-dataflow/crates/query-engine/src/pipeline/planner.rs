@@ -1013,6 +1013,10 @@ impl<'a> PipelinePlanner<'a> {
                         || source_references_col_or_key(right, referenced)
                 }
                 ScopedExpr::BitmapNot(child) => source_references_col_or_key(child, referenced),
+                ScopedExpr::Custom(ext) => ext
+                    .children()
+                    .iter()
+                    .any(|child| source_references_col_or_key(child, referenced)),
             }
         }
 

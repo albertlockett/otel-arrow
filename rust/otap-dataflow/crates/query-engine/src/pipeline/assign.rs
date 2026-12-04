@@ -2328,6 +2328,11 @@ fn validate_expr_cardinality(
         ScopedExpr::BitmapNot(child) => {
             validate_expr_cardinality(dest_attrs_id, dest_query_location, child)?;
         }
+        ScopedExpr::Custom(ext) => {
+            for child in ext.children() {
+                validate_expr_cardinality(dest_attrs_id, dest_query_location, child)?;
+            }
+        }
     }
 
     Ok(())
@@ -2436,6 +2441,15 @@ fn validate_struct_col_assign_cardinality(
         }
         ScopedExpr::JoinAndEval { children, .. } => {
             for child in children {
+                validate_struct_col_assign_cardinality(
+                    dest_struct_name,
+                    dest_query_location,
+                    child,
+                )?;
+            }
+        }
+        ScopedExpr::Custom(ext) => {
+            for child in ext.children() {
                 validate_struct_col_assign_cardinality(
                     dest_struct_name,
                     dest_query_location,

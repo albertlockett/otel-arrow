@@ -160,6 +160,7 @@ impl ScopedExpr {
                 execute_bitmap_or_as_value(left, right, otap_batch, eval_ctx)
             }
             Self::BitmapNot(child) => execute_bitmap_not_as_value(child, otap_batch, eval_ctx),
+            Self::Custom(ext) => ext.execute_as_value(otap_batch, eval_ctx),
         }
     }
 

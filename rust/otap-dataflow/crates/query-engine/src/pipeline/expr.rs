@@ -40,6 +40,7 @@
 //!
 //! *Current status* - for now this only supports a small set of binary arithmetic operations.
 
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{ArrayRef, AsArray, RecordBatch};
@@ -48,11 +49,15 @@ use datafusion::logical_expr::{ColumnarValue, Expr};
 use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::scalar::ScalarValue;
 
+use otel_arrow_dfe_pdata::OtapArrowRecords;
+use otel_arrow_dfe_pdata::otap::filter::IdBitmapPool;
 use otel_arrow_dfe_pdata::otlp::attributes::cbor::SerializedValuePathElement;
 use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::error::Result;
 use crate::pipeline::expr::batch::BatchEval;
+use crate::pipeline::expr::bitmap::ScopedIdMask;
+use crate::pipeline::expr::eval::EvalContext;
 use crate::pipeline::planner::{AttributesIdentifier, ColumnAccessor, RecordType};
 use crate::pipeline::project::{Projection, ProjectionOptions};
 
@@ -393,6 +398,60 @@ pub(crate) enum ScopedExpr {
 
     /// Negate a boolean-producing child via IdMask bitmap inversion (NOT).
     BitmapNot(Box<ScopedExpr>),
+
+    /// Extensibility escape hatch: a node whose behavior is supplied by a trait object
+    /// rather than a fixed variant.
+    ///
+    /// Unlike the other variants, which are a closed set the planner and evaluator match on
+    /// exhaustively, a `Custom` node delegates its evaluation and scope resolution to a
+    /// [`ScopedExprExt`] implementation. This lets out-of-tree tooling (behind the
+    /// `visualizer` feature) wrap any subtree in a decorator -- for example to observe
+    /// per-node runtime results during a real top-down evaluation -- without adding a bespoke
+    /// hook to the hot evaluation paths.
+    ///
+    /// `Custom` nodes are only ever introduced *after* planning and validation, by code that
+    /// transforms an already-planned tree. The planner never produces one, so planning and
+    /// validation code paths treat it as unreachable.
+    ///
+    // The only constructor lives in feature-gated tooling (the `visualizer` module), so the
+    // default build sees this variant as unconstructed. That is expected: it is a deliberate,
+    // always-present extensibility point, not dead code.
+    #[allow(dead_code)]
+    Custom(Box<dyn ScopedExprExt>),
+}
+
+/// Behavior for a [`ScopedExpr::Custom`] node.
+///
+/// A `Custom` node forwards the runtime surface of a `ScopedExpr` -- the two execution modes
+/// and effective-scope resolution -- to an implementation of this trait, and exposes its
+/// wrapped child nodes for traversal. This is the extensibility counterpart to the
+/// dynamic-dispatch node types elsewhere in the stack (`PipelineStage`, DataFusion's
+/// `LogicalPlan`/`ExecutionPlan`), applied to the otherwise-closed `ScopedExpr` enum.
+///
+/// The surface is intentionally minimal: only the methods actually exercised when a `Custom`
+/// node participates in a real evaluation are present. Planning- and validation-time code
+/// never encounters a `Custom` node, so those methods are deliberately absent here.
+pub(crate) trait ScopedExprExt: std::fmt::Debug {
+    /// Delegate for [`ScopedExpr::execute_as_value`].
+    fn execute_as_value(
+        &mut self,
+        otap_batch: &OtapArrowRecords,
+        eval_ctx: &EvalContext<'_>,
+    ) -> Result<Option<ScopedValue>>;
+
+    /// Delegate for [`ScopedExpr::execute_as_id_mask`].
+    fn execute_as_id_mask(
+        &mut self,
+        otap_batch: &OtapArrowRecords,
+        eval_ctx: &EvalContext<'_>,
+        pool: &mut IdBitmapPool,
+    ) -> Result<ScopedIdMask>;
+
+    /// Delegate for [`ScopedExpr::effective_value_scope`].
+    fn effective_value_scope(&self, record_type: &RecordType) -> Result<Cow<'_, DataScope>>;
+
+    /// The child nodes wrapped by this custom node, for tree traversal.
+    fn children(&self) -> &[ScopedExpr];
 }
 
 /// A column of values together with scope metadata describing where those values came from
