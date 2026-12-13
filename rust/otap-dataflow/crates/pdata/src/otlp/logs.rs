@@ -204,6 +204,13 @@ impl ProtoBytesEncoder for LogsProtoBytesEncoder {
             return Ok(());
         };
 
+        // Fast path: 0 rows -- nothing to encode. Return early so we do not
+        // emit a spurious empty ResourceLog wrapper from the encode_len_delimited
+        // loop below.
+        if logs_rb.num_rows() == 0 {
+            return Ok(());
+        }
+
         let logs_data_arrays = LogsDataArrays::try_from(&*otap_batch)?;
 
         self.reset();

@@ -1199,6 +1199,51 @@ impl<'a> ExprPlanner<'a> {
         // resolve the sub-field based on the other side's type
         resolve_body_field_in_planned_ops(&mut left, &mut right);
 
+        // Detect field-vs-field AnyValue comparisons (both sides are AnyValue columns).
+        // Build a type-aware AND conjunction to bypass the UDF, which loses type info.
+        // Only apply this optimization for same-scope comparisons where both sides
+        // can be resolved to columns in the same record batch. Cross-scope comparisons
+        // must use the UDF path since the join produces "left"/"right" columns that
+        // cannot be combined with field() access for the conjunction.
+        //
+        // Only optimize body-to-body comparisons: body always exists as a column.
+        // Attribute-to-attribute comparisons may reference an absent attributes payload,
+        // in which case the UDF handles absent columns as null correctly.
+        if operator == Operator::Eq && is_body_planned_op(&left) && is_body_planned_op(&right) {
+            let scope = try_combine_scopes(&left, &right);
+
+            // Only optimize same-scope (Eval) comparisons. Cross-scope falls through
+            // to the UDF path which handles AnyValue comparison via type-tag dispatch.
+            if let (Some(scope), ScopedExpr::Eval { .. }, ScopedExpr::Eval { .. }) =
+                (scope, &left.expr, &right.expr)
+            {
+                let left_typed_field = expr_type_to_any_value_field(&left.expr_type);
+                let right_typed_field = expr_type_to_any_value_field(&right.expr_type);
+
+                let left_col_name = match left.expr_type {
+                    ExprLogicalType::AnyValue => crate::consts::BODY_FIELD_NAME.to_string(),
+                    _ => VALUE_COLUMN_NAME.to_string(),
+                };
+
+                let right_col_name = match right.expr_type {
+                    ExprLogicalType::AnyValue => crate::consts::BODY_FIELD_NAME.to_string(),
+                    _ => VALUE_COLUMN_NAME.to_string(),
+                };
+
+                let conj = build_any_value_conjunction(
+                    &|| col(&left_col_name),
+                    &|| col(&right_col_name),
+                    left_typed_field,
+                    right_typed_field,
+                );
+
+                return Ok(ScopedExpr::Eval {
+                    scope,
+                    eval: LeafEval::new_df_expr(conj, false)?,
+                });
+            }
+        }
+
         // apply type coercion (ignore result type -- comparisons always produce bool)
         if let (Some(le), Some(re), Some(lt), Some(rt)) =
             extract_coercion_parts(&mut left, &mut right)
@@ -2403,6 +2448,70 @@ fn is_simple_attr_value_column(planned: &PlannedOp) -> bool {
             eval: LeafEval::DatafusionExpr { logical_expr: Expr::Column(c), .. },
         } if c.name() == VALUE_COLUMN_NAME
     )
+}
+
+/// Map a PlannedOp's expr_type to the corresponding AnyValue sub-field name.
+///
+/// Returns None if the expression still represents the full AnyValue struct.
+fn expr_type_to_any_value_field(expr_type: &ExprLogicalType) -> Option<&'static str> {
+    match expr_type {
+        ExprLogicalType::String => Some(consts::ATTRIBUTE_STR),
+        ExprLogicalType::AnyInt | ExprLogicalType::Int32 | ExprLogicalType::Int64 => {
+            Some(consts::ATTRIBUTE_INT)
+        }
+        ExprLogicalType::Float64 => Some(consts::ATTRIBUTE_DOUBLE),
+        ExprLogicalType::Boolean => Some(consts::ATTRIBUTE_BOOL),
+        _ => None,
+    }
+}
+
+/// Build an AND conjunction comparing two AnyValue columns for equality.
+///
+/// The `left_col` / `right_col` closures produce `Expr` references to the left/right
+/// entry point (e.g. `col("body")` or `col("left")`). The conjunction checks that:
+/// (1) the type tags match, and (2) all typed sub-fields match (for AnyValue-vs-AnyValue)
+/// or only the specific typed field matches (when one side is pre-typed).
+fn build_any_value_conjunction(
+    left_col: &dyn Fn() -> Expr,
+    right_col: &dyn Fn() -> Expr,
+    left_typed_field: Option<&str>,
+    right_typed_field: Option<&str>,
+) -> Expr {
+    // Start with type comparison
+    let mut conj: Expr = Expr::BinaryExpr(BinaryExpr::new(
+        Box::new(left_col().field(consts::ATTRIBUTE_TYPE)),
+        Operator::Eq,
+        Box::new(right_col().field(consts::ATTRIBUTE_TYPE)),
+    ));
+
+    // Compare typed fields:
+    // - If both sides are AnyValue struct, compare ALL typed fields
+    // - If one side is typed, compare only that field
+    let all_fields = [
+        consts::ATTRIBUTE_STR,
+        consts::ATTRIBUTE_INT,
+        consts::ATTRIBUTE_DOUBLE,
+        consts::ATTRIBUTE_BOOL,
+        consts::ATTRIBUTE_BYTES,
+        consts::ATTRIBUTE_SER,
+    ];
+
+    let fields_to_compare: Vec<&str> = match (left_typed_field, right_typed_field) {
+        (None, None) => all_fields.to_vec(),
+        (Some(f), _) => vec![f],
+        (_, Some(f)) => vec![f],
+    };
+
+    for field_name in fields_to_compare {
+        let field_eq = Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(left_col().field(field_name)),
+            Operator::Eq,
+            Box::new(right_col().field(field_name)),
+        ));
+        conj = conj.and(field_eq);
+    }
+
+    conj
 }
 
 /// Check if a `PlannedOp` is a `col("value")` reference (used in attribute-level pipelines

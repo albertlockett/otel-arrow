@@ -126,6 +126,11 @@ impl ProtoBytesEncoder for TracesProtoBytesEncoder {
             return Ok(());
         };
 
+        // Fast path: 0 rows -- nothing to encode.
+        if spans_rb.num_rows() == 0 {
+            return Ok(());
+        }
+
         let traces_data_arrays = TracesDataArrays::try_from(&*otap_batch)?;
 
         self.reset();

@@ -307,6 +307,11 @@ impl ProtoBytesEncoder for MetricsProtoBytesEncoder {
             return Ok(());
         };
 
+        // Fast path: 0 rows -- nothing to encode.
+        if metrics_rb.num_rows() == 0 {
+            return Ok(());
+        }
+
         let metrics_data_arrays = MetricsDataArrays::try_from(&*otap_batch)?;
 
         self.reset();

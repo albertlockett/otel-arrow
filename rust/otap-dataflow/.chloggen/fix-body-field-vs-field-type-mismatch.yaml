@@ -1,0 +1,9 @@
+change_type: bug_fix
+component: query-engine
+note: Fixed field-vs-field comparisons on `body` that lost type tags, causing incorrect query matches.
+issues: ["5030"]
+subtext: |
+  Queries comparing `body == attributes["x"]` no longer match values of
+  different types (for example, a string body `"123"` would incorrectly
+  match an integer attribute `123`). The fix introduces a type-aware AND
+  conjunction that first compares type tags, then typed sub-fields.

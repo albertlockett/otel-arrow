@@ -564,6 +564,9 @@ mod test {
     use crate::pipeline::id_mask::IdMask;
     use crate::pipeline::{Pipeline, PipelineOptions};
 
+    use crate::parser::default_parser_options;
+    use crate::pipeline::{SignalContext, SignalKind};
+
     use super::*;
     use otel_arrow_dfe_pdata::OtapPayloadHelpers;
     use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
@@ -576,6 +579,17 @@ mod test {
             bm.insert(id);
         }
         bm
+    }
+
+    /// Check whether the records are semantically empty (no data rows).
+    ///
+    /// This is the preferred way to check for emptiness because the internal
+    /// batch representation may differ (e.g. `[None, None, Some(0-row), None]`
+    /// vs `[None, None, None, None]`) even though both represent zero records.
+    fn is_empty_result(records: &OtapArrowRecords) -> bool {
+        records
+            .root_record_batch()
+            .map_or(true, |rb| rb.num_rows() == 0)
     }
     use otel_arrow_contrib_data_engine_kql_parser::{KqlParser, Parser};
     use otel_arrow_dfe_pdata::otap::filter::IdBitmap;
@@ -900,6 +914,311 @@ mod test {
         assert_eq!(
             &result.resource_logs[0].scope_logs[0].log_records,
             &[input[0].clone(), input[1].clone(), input[5].clone()]
+        );
+    }
+
+    /// Scenario: field-vs-field body comparison where both sides have the same
+    /// type (string) and matching values -- all three match.
+    /// Guarantees: all matching body values are returned, non-matching and missing
+    /// body rows are excluded.
+    #[tokio::test]
+    async fn test_filter_logs_body_eq_attributes_matching_strings() {
+        let input = vec![
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("hello"),
+                )])
+                .event_name("1")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("hello"),
+                )])
+                .event_name("2")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("world"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("hello"),
+                )])
+                .event_name("3")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("hello"),
+                )])
+                .event_name("4")
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("hello"),
+                )])
+                .event_name("5")
+                .finish(),
+        ];
+
+        let query = r#"logs | where body == attributes["my_attr"]"#;
+        let result = exec_logs_pipeline::<OplParser>(query, to_logs_data(input.clone())).await;
+
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[input[0].clone(), input[1].clone(), input[3].clone()]
+        );
+    }
+
+    /// Scenario: field-vs-field body comparison where both sides are the same
+    /// type (string) but different values -- no rows match.
+    /// Guarantees: the conjunction correctly checks both type and value, so
+    /// rows with different values are excluded.
+    #[tokio::test]
+    async fn test_filter_logs_body_eq_attributes_same_type_different_value() {
+        let input = vec![
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("world"),
+                )])
+                .event_name("1")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("world"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("hello"),
+                )])
+                .event_name("2")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("same"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("different"),
+                )])
+                .event_name("3")
+                .finish(),
+        ];
+
+        let query = r#"logs | where body == attributes["my_attr"]"#;
+        let result = exec_logs_pipeline::<OplParser>(query, to_logs_data(input.clone())).await;
+
+        assert_eq!(
+            result.resource_logs.len(),
+            0,
+            "no rows should match when values differ"
+        );
+    }
+
+    /// Scenario: field-vs-field body comparison where one side is string type
+    /// and the other is int type -- no rows match despite both having value `42`.
+    /// Guarantees: type mismatch prevents matching even when the underlying
+    /// value bytes might be the same.
+    #[tokio::test]
+    async fn test_filter_logs_body_eq_attributes_different_types() {
+        let input = vec![
+            LogRecord::build()
+                .body(AnyValue::new_string("42"))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_int(42))])
+                .event_name("1")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_int(42))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_string("42"))])
+                .event_name("2")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("42"))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_string("43"))])
+                .event_name("3")
+                .finish(),
+        ];
+
+        let query = r#"logs | where body == attributes["my_attr"]"#;
+        let otap_batch = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(input.clone())));
+        let options = default_parser_options();
+        let parser_result2 = OplParser::parse_with_options(query, options).unwrap();
+        let mut pipeline = Pipeline::new_with_options(
+            parser_result2.pipeline,
+            PipelineOptions {
+                signal_context: SignalContext::Single(SignalKind::Logs),
+                ..Default::default()
+            },
+        );
+        let raw_result = pipeline.execute(otap_batch).await.unwrap();
+        let result = otap_to_logs_data(raw_result);
+
+        assert_eq!(
+            result.resource_logs.len(),
+            0,
+            "type mismatch should prevent matching"
+        );
+    }
+
+    /// Scenario: field-vs-field body comparison where both sides are int type
+    /// with matching values -- should match.
+    /// Guarantees: int-vs-int comparison works correctly through the conjunction.
+    #[tokio::test]
+    async fn test_filter_logs_body_eq_attributes_matching_ints() {
+        let input = vec![
+            LogRecord::build()
+                .body(AnyValue::new_int(100))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_int(100))])
+                .event_name("1")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_int(200))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_int(100))])
+                .event_name("2")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_int(100))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_int(100))])
+                .event_name("3")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("100"))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_int(100))])
+                .event_name("4")
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_int(100))])
+                .event_name("5")
+                .finish(),
+        ];
+
+        let query = r#"logs | where body == attributes["my_attr"]"#;
+        let result = exec_logs_pipeline::<OplParser>(query, to_logs_data(input.clone())).await;
+
+        // Only rows 1 and 3 match (both are int 100). Row 4 is string "100" (type mismatch).
+        // Row 2 is int 200 (value mismatch).
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[input[0].clone(), input[2].clone()]
+        );
+    }
+
+    /// Scenario: field-vs-field body comparison in reverse order
+    /// (`attributes["key"] == body`) -- matches when both have same type and value.
+    /// Guarantees: the type + value conjunction correctly handles
+    /// cross-scope AnyValue comparisons where body and a string attribute share the same
+    /// underlying type.
+    #[tokio::test]
+    async fn test_filter_logs_body_eq_attributes_reverse_order() {
+        let input = vec![
+            LogRecord::build()
+                .body(AnyValue::new_string("test"))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_string("test"))])
+                .event_name("1")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("test"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("other"),
+                )])
+                .event_name("2")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("other"))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_string("test"))])
+                .event_name("3")
+                .finish(),
+        ];
+
+        let query = r#"logs | where attributes["my_attr"] == body"#;
+        let result = exec_logs_pipeline::<OplParser>(query, to_logs_data(input.clone())).await;
+
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[input[0].clone()]
+        );
+    }
+
+    /// Scenario: field-vs-field body comparison with matching and mismatching
+    /// boolean types -- only matching boolean pairs match.
+    /// Guarantees: bool-vs-anyValue comparisons correctly check type + value.
+    #[tokio::test]
+    async fn test_filter_logs_body_eq_attributes_matching_bools() {
+        let input = vec![
+            LogRecord::build()
+                .body(AnyValue::new_bool(true))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_bool(true))])
+                .event_name("1")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_bool(false))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_bool(true))])
+                .event_name("2")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_bool(true))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_bool(false))])
+                .event_name("3")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_bool(true))
+                .attributes(vec![KeyValue::new("my_attr", AnyValue::new_string("true"))])
+                .event_name("4")
+                .finish(),
+        ];
+
+        let query = r#"logs | where body == attributes["my_attr"]"#;
+        let result = exec_logs_pipeline::<OplParser>(query, to_logs_data(input.clone())).await;
+
+        // Only row 1 matches (both bool true). Row 2 (bool false mismatch).
+        // Row 3 (body true, attr false mismatch). Row 4 (type mismatch).
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[input[0].clone()]
+        );
+    }
+
+    /// Scenario: field-vs-field body comparison with one side having missing
+    /// body -- rows without body should not match.
+    /// Guarantees: absent body rows are correctly excluded from results.
+    #[tokio::test]
+    async fn test_filter_logs_body_eq_attributes_absent_body() {
+        let input = vec![
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("hello"),
+                )])
+                .event_name("1")
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("hello"),
+                )])
+                .event_name("2")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .attributes(vec![KeyValue::new(
+                    "my_attr",
+                    AnyValue::new_string("hello"),
+                )])
+                .event_name("3")
+                .finish(),
+        ];
+
+        let query = r#"logs | where body == attributes["my_attr"]"#;
+        let result = exec_logs_pipeline::<OplParser>(query, to_logs_data(input.clone())).await;
+
+        // Only rows 1 and 3 match (row 2 has no body).
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[input[0].clone(), input[2].clone()]
         );
     }
 
@@ -2926,7 +3245,7 @@ mod test {
             .await
             .unwrap();
         // assert it's equal to empty batch because there were no matches
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()));
+        assert!(is_empty_result(&result));
 
         // assert we have the correct behaviour when filtering by attributes as well
         let parser_result = KqlParser::parse("logs | where attributes[\"a\"] == \"1234\"").unwrap();
@@ -2935,7 +3254,7 @@ mod test {
             .execute(to_otap_logs(log_records.clone()))
             .await
             .unwrap();
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()))
+        assert!(is_empty_result(&result))
     }
 
     #[tokio::test]
@@ -2989,7 +3308,7 @@ mod test {
             .execute(to_otap_logs(log_records.clone()))
             .await
             .unwrap();
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()));
+        assert!(is_empty_result(&result));
 
         // check that the same result happens when filtering by resource and scope attrs
         let parser_result =
@@ -2999,7 +3318,7 @@ mod test {
             .execute(to_otap_logs(log_records.clone()))
             .await
             .unwrap();
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()));
+        assert!(is_empty_result(&result));
 
         // check that the same result happens when filtering by resource and scope attrs
         let parser_result =
@@ -3009,7 +3328,7 @@ mod test {
             .execute(to_otap_logs(log_records.clone()))
             .await
             .unwrap();
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()));
+        assert!(is_empty_result(&result));
 
         // check that inverting the filters above basically just return the original record batch
         for inverted_attrs_filter in [
@@ -3468,7 +3787,7 @@ mod test {
             .await
             .unwrap();
         // assert it's equal to empty batch because there were no matches
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()));
+        assert!(is_empty_result(&result));
 
         // assert we do the right thing where the null is on the left and value on the right
         let parser_result = P::parse(&format!("logs | where {null_lit} != severity_text")).unwrap();
@@ -3477,7 +3796,7 @@ mod test {
             .execute(to_otap_logs(log_records.clone()))
             .await
             .unwrap();
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()))
+        assert!(is_empty_result(&result))
     }
 
     #[tokio::test]
@@ -3739,7 +4058,7 @@ mod test {
             .execute(otlp_to_otap(&OtlpProtoMessage::Logs(input)))
             .await
             .unwrap();
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()))
+        assert!(is_empty_result(&result))
     }
 
     #[tokio::test]
@@ -3911,7 +4230,7 @@ mod test {
             .await
             .unwrap();
         // assert it's equal to empty batch because there were no matches
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()));
+        assert!(is_empty_result(&result));
 
         // assert we do the right thing where the null is on the left and value on the right
         let parser_result =
@@ -3921,7 +4240,7 @@ mod test {
             .execute(to_otap_logs(log_records.clone()))
             .await
             .unwrap();
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()))
+        assert!(is_empty_result(&result))
     }
 
     #[tokio::test]
@@ -4948,7 +5267,7 @@ mod test {
         // no attrs to start
         let batch1 = to_otap_logs(vec![LogRecord::build().event_name("a").finish()]);
         let result = pipeline.execute(batch1).await.unwrap();
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()));
+        assert!(is_empty_result(&result));
 
         // now process a batch with some attrs
         let log_records = vec![
@@ -4965,7 +5284,7 @@ mod test {
         // handle another record batch with missing attributes
         let batch3 = to_otap_logs(vec![LogRecord::build().event_name("a").finish()]);
         let result = pipeline.execute(batch3).await.unwrap();
-        assert_eq!(result, OtapArrowRecords::Logs(Logs::default()));
+        assert!(is_empty_result(&result));
     }
 
     #[tokio::test]
@@ -6292,7 +6611,7 @@ mod test {
         let traces_ouptut = pipeline.execute(traces_input).await.unwrap();
 
         // assert it returns empty traces
-        assert_eq!(traces_ouptut, OtapArrowRecords::Traces(Traces::default()));
+        assert!(is_empty_result(&traces_ouptut));
     }
 
     #[tokio::test]
@@ -6312,7 +6631,7 @@ mod test {
         let logs_ouptut = pipeline.execute(logs_input).await.unwrap();
 
         // assert it returns empty traces
-        assert_eq!(logs_ouptut, OtapArrowRecords::Logs(Logs::default()));
+        assert!(is_empty_result(&logs_ouptut));
 
         let traces_input = otlp_to_otap(&OtlpProtoMessage::Traces(to_traces_data(vec![
             Span::default(),

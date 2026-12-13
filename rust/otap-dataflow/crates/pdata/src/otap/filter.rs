@@ -1611,11 +1611,11 @@ pub fn otap_batch_selections(
             error: "root selection length does not match the batch".into(),
         });
     }
+    let root_type = input.root_payload_type();
+    selections[POSITION_LOOKUP[root_type as usize]] = Some(selection.clone());
     if selection.true_count() == 0 {
         return Ok(selections);
     }
-    let root_type = input.root_payload_type();
-    selections[POSITION_LOOKUP[root_type as usize]] = Some(selection.clone());
     let mut bitmap = pool.acquire();
     let result =
         collect_child_selections(input, root_type, selection, &mut bitmap, &mut selections);
@@ -1723,13 +1723,207 @@ pub fn filter_otap_batch(
         return Ok(otap_batch.clone());
     }
 
-    // Fast path: everything filtered -- return empty storage
+    // Fast path: everything filtered -- return 0-row batches with schema
+    // preserved for downstream OTLP conversion. We still need to filter child
+    // batches; they will each become 0 rows but retain their schema.
     if selection_vec.false_count() == root_batch.num_rows() {
-        return Ok(match otap_batch.root_payload_type() {
+        let mut output = match otap_batch.root_payload_type() {
             ArrowPayloadType::Logs => OtapArrowRecords::Logs(Logs::default()),
             ArrowPayloadType::Spans => OtapArrowRecords::Traces(Traces::default()),
             _ => OtapArrowRecords::Metrics(Metrics::default()),
-        });
+        };
+        let zero_row_batch = filter_record_batch(root_batch, selection_vec)
+            .expect("filter_record_batch on empty selection succeeds");
+        output
+            .set(otap_batch.root_payload_type(), zero_row_batch)
+            .expect("valid otap batch");
+
+        // Filter child batches using an IdBitmap from the pool.
+        // Each child batch will become 0 rows (no surviving parent IDs),
+        // but retain its schema for OTLP conversion.
+        let mut id_bitmap = pool.acquire();
+        let result = (|| -> Result<OtapArrowRecords> {
+            match otap_batch.root_payload_type() {
+                ArrowPayloadType::Logs => {
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::LogAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ScopeAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ResourceAttrs,
+                        &mut id_bitmap,
+                    )?;
+                }
+                ArrowPayloadType::Spans => {
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::SpanAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ScopeAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ResourceAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::SpanEvents,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::SpanEventAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::SpanLinks,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::SpanLinkAttrs,
+                        &mut id_bitmap,
+                    )?;
+                }
+                ArrowPayloadType::UnivariateMetrics | ArrowPayloadType::MultivariateMetrics => {
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::MetricAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ScopeAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ResourceAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::SummaryDataPoints,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::SummaryDpAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::NumberDataPoints,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::NumberDpAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::NumberDpExemplars,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::NumberDpExemplarAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::HistogramDataPoints,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::HistogramDpAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::HistogramDpExemplars,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::HistogramDpExemplarAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt16Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ExpHistogramDataPoints,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ExpHistogramDpAttrs,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ExpHistogramDpExemplars,
+                        &mut id_bitmap,
+                    )?;
+                    filter_child_batch::<UInt32Type>(
+                        otap_batch,
+                        &mut output,
+                        ArrowPayloadType::ExpHistogramDpExemplarAttrs,
+                        &mut id_bitmap,
+                    )?;
+                }
+                signal_type => {
+                    return Err(Error::Format {
+                        error: format!(
+                            "signal type {signal_type:?} not yet supported by filter_otap_batch"
+                        ),
+                    });
+                }
+            }
+            Ok(output)
+        })();
+        pool.release(id_bitmap);
+        return result;
     }
 
     // Create new output storage of the same signal type.
