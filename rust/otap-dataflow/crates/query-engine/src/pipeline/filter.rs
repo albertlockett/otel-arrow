@@ -5796,6 +5796,212 @@ mod test {
         test_filter_attribute_vs_attribute::<OplParser>().await;
     }
 
+    /// Test that comparing an attribute value to itself always produces true.
+    ///
+    /// This exercises the same-key attribute comparison path where both sides
+    /// reference the same attribute key, which was previously producing
+    /// inconsistent results (Issue #5033).
+    ///
+    /// Scenario: attributes["x"] == attributes["x"] with various value types
+    /// Guarantees: every row matches, regardless of attribute value type
+    async fn test_filter_attribute_same_key_self_compare<P: Parser>() {
+        let log_records = vec![
+            LogRecord::build()
+                .event_name("string_val")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_string("hello"))])
+                .finish(),
+            LogRecord::build()
+                .event_name("int_val")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_int(42))])
+                .finish(),
+            LogRecord::build()
+                .event_name("bool_val")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_bool(true))])
+                .finish(),
+            LogRecord::build()
+                .event_name("double_val")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_double(3.14))])
+                .finish(),
+            LogRecord::build()
+                .event_name("string_val2")
+                .attributes(vec![KeyValue::new(
+                    "x",
+                    AnyValue::new_string("different_string"),
+                )])
+                .finish(),
+        ];
+
+        // attributes["x"] == attributes["x"] should match ALL rows
+        // because a value always equals itself regardless of type
+        let result = exec_logs_pipeline::<P>(
+            "logs | where attributes[\"x\"] == attributes[\"x\"]",
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        let event_names: Vec<String> = result.resource_logs[0].scope_logs[0]
+            .log_records
+            .iter()
+            .map(|r| r.event_name.clone())
+            .collect();
+        assert_eq!(event_names.len(), 5, "all 5 rows should match");
+    }
+
+    /// Test that attributes["x"] == attributes["x"] does NOT drop rows missing
+    /// the attribute key. null == null should evaluate to true, keeping those
+    /// rows in the result (Issue #5033).
+    ///
+    /// Scenario: record A has NO attribute "x", record B has x = "a".
+    /// Both records should survive the filter because null == null is true.
+    /// Guarantees: rows missing the attribute key are preserved when comparing
+    /// the attribute to itself
+    async fn test_filter_attribute_same_key_missing_attr<P: Parser>() {
+        let log_records = vec![
+            LogRecord::build().event_name("no_attr").finish(),
+            LogRecord::build()
+                .event_name("has_attr")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_string("a"))])
+                .finish(),
+        ];
+
+        let result = exec_logs_pipeline::<P>(
+            "logs | where attributes[\"x\"] == attributes[\"x\"]",
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        let event_names: Vec<String> = result.resource_logs[0].scope_logs[0]
+            .log_records
+            .iter()
+            .map(|r| r.event_name.clone())
+            .collect();
+        // Both rows should survive: null == null is true
+        assert_eq!(
+            event_names.len(),
+            2,
+            "all rows including missing-attr should match"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_filter_attribute_same_key_self_compare_kql_parser() {
+        test_filter_attribute_same_key_self_compare::<KqlParser>().await;
+    }
+
+    #[tokio::test]
+    async fn test_filter_attribute_same_key_self_compare_opl_parser() {
+        test_filter_attribute_same_key_self_compare::<OplParser>().await;
+    }
+
+    #[tokio::test]
+    async fn test_filter_attribute_same_key_missing_attr_kql_parser() {
+        test_filter_attribute_same_key_missing_attr::<KqlParser>().await;
+    }
+
+    #[tokio::test]
+    async fn test_filter_attribute_same_key_missing_attr_opl_parser() {
+        test_filter_attribute_same_key_missing_attr::<OplParser>().await;
+    }
+
+    /// Scenario: `attributes["x"] != attributes["x"]` should always be false, so no
+    /// rows match — including rows missing the attribute key (null != null is false).
+    /// Guarantees: irreflexive comparison of same attribute to itself always produces
+    ///             false, filtering out all rows
+    async fn test_filter_attribute_same_key_not_self_compare<P: Parser>() {
+        let log_records = vec![
+            LogRecord::build().event_name("no_attr").finish(),
+            LogRecord::build()
+                .event_name("has_attr")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_string("a"))])
+                .finish(),
+        ];
+
+        let result = exec_logs_pipeline::<P>(
+            "logs | where attributes[\"x\"] != attributes[\"x\"]",
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        // No rows should survive: v != v is always false.
+        // When all rows are filtered out the result may have no resource_logs,
+        // or resource_logs with zero log_records.
+        let total_records: usize = result
+            .resource_logs
+            .iter()
+            .flat_map(|rl| rl.scope_logs.iter())
+            .flat_map(|sl| sl.log_records.iter())
+            .count();
+        assert_eq!(
+            total_records, 0,
+            "irreflexive same-key comparison should match no rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_filter_attribute_same_key_not_self_compare_kql_parser() {
+        test_filter_attribute_same_key_not_self_compare::<KqlParser>().await;
+    }
+
+    #[tokio::test]
+    async fn test_filter_attribute_same_key_not_self_compare_opl_parser() {
+        test_filter_attribute_same_key_not_self_compare::<OplParser>().await;
+    }
+
+    /// Test that comparing an attribute value to a matching literal always produces true.
+    ///
+    /// Scenario: attributes["x"] == "known_value" where the attribute actually contains
+    ///           "known_value". Every such row should match.
+    /// Guarantees: attribute value equality with a literal works correctly for all types
+    async fn test_filter_attribute_vs_matching_literal<P: Parser>() {
+        let log_records = vec![
+            LogRecord::build()
+                .event_name("match")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_string("match_this"))])
+                .finish(),
+            LogRecord::build()
+                .event_name("no_match")
+                .attributes(vec![KeyValue::new(
+                    "x",
+                    AnyValue::new_string("other_value"),
+                )])
+                .finish(),
+            LogRecord::build()
+                .event_name("int_match")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_int(100))])
+                .finish(),
+        ];
+
+        let result = exec_logs_pipeline::<P>(
+            "logs | where attributes[\"x\"] == \"match_this\"",
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[log_records[0].clone()],
+            "only the matching row should be returned"
+        );
+
+        // Now test with the int value
+        let result2 = exec_logs_pipeline::<P>(
+            "logs | where attributes[\"x\"] == 100",
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            &result2.resource_logs[0].scope_logs[0].log_records,
+            &[log_records[2].clone()],
+            "int comparison with matching literal should work"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_filter_attribute_vs_matching_literal_kql_parser() {
+        test_filter_attribute_vs_matching_literal::<KqlParser>().await;
+    }
+
+    #[tokio::test]
+    async fn test_filter_attribute_vs_matching_literal_opl_parser() {
+        test_filter_attribute_vs_matching_literal::<OplParser>().await;
+    }
+
     /// Filter with arithmetic in the predicate: severity_number + 1 > 10
     async fn test_filter_arithmetic_in_predicate<P: Parser>() {
         let log_records = vec![

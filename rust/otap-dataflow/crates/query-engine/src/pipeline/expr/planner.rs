@@ -2047,7 +2047,48 @@ impl<'a> ExprPlanner<'a> {
         let possible_scope = try_combine_scopes(&left, &right);
 
         match (possible_scope, left.expr, right.expr) {
-            // If same scope and both sides are datafusion exprs, combine into a single df expr
+            // Same attribute key compared to itself: always true for reflexive operators
+            // (Eq, LtEq, GtEq) and always false for irreflexive ones (NotEq, Lt, Gt).
+            // Returning a static scalar avoids the attribute-key filtering in project_attrs
+            // that would otherwise drop rows without the key.
+            (
+                Some(DataScope::Attribute(_attr_scope, _key, _path)),
+                ScopedExpr::Eval {
+                    eval:
+                        LeafEval::DatafusionExpr {
+                            logical_expr: Expr::Column(ref left_col),
+                            ..
+                        },
+                    ..
+                },
+                ScopedExpr::Eval {
+                    eval:
+                        LeafEval::DatafusionExpr {
+                            logical_expr: Expr::Column(ref right_col),
+                            ..
+                        },
+                    ..
+                },
+            ) if left_col.name == VALUE_COLUMN_NAME && right_col.name == VALUE_COLUMN_NAME => {
+                let lit_val = match operator {
+                    Operator::Eq | Operator::LtEq | Operator::GtEq => lit(true),
+                    Operator::NotEq | Operator::Lt | Operator::Gt => lit(false),
+                    _ => {
+                        return Err(Error::ExecutionError {
+                            cause: format!(
+                                "unhandled reflexive comparison operator {:?}",
+                                operator
+                            ),
+                        });
+                    }
+                };
+                return Ok(ScopedExpr::Eval {
+                    scope: DataScope::StaticScalar,
+                    eval: LeafEval::new_df_expr(lit_val, dict_downcast)?,
+                });
+            }
+
+            // Fallback: merge same-scope attribute columns into a single DF expr
             (
                 Some(scope),
                 ScopedExpr::Eval {
