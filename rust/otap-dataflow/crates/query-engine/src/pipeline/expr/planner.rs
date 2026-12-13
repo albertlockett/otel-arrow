@@ -1253,6 +1253,22 @@ impl<'a> ExprPlanner<'a> {
     ) -> Result<ScopedExpr> {
         let possible_scope = try_combine_scopes(&left, &right);
 
+        // For same-attribute-key equality (e.g. attributes["x"] == attributes["x"]), don't
+        // combine into a single Eval: each side must project independently so the join preserves
+        // rows that are absent from one side (null == null is true).
+        let force_split_join = {
+            let (left_scope, right_scope) = (left.expr.eval_scope(), right.expr.eval_scope());
+            if let (
+                Some(DataScope::Attribute(l_attr, l_key, l_path)),
+                Some(DataScope::Attribute(r_attr, r_key, r_path)),
+            ) = (left_scope, right_scope)
+            {
+                op == Operator::Eq && l_attr == r_attr && l_key == r_key && l_path == r_path
+            } else {
+                false
+            }
+        };
+
         // A single DF expr can only compare both sides if each tolerates a `Null` projected for a
         // missing column (so `null == null` evaluates correctly). If one side would not (e.g.
         // `substring(col, x) == ...`), split the operands so each is evaluated separately and null
@@ -1260,8 +1276,10 @@ impl<'a> ExprPlanner<'a> {
         let both_sides_null_tolerant = is_null_tolerant_scoped_df_expr(&left.expr)
             && is_null_tolerant_scoped_df_expr(&right.expr);
 
-        // Attribute batches do not support `JoinAndEval`, so never split there.
-        let should_avoid_split_eval = both_sides_null_tolerant || self.record_type.is_attribute();
+        // Attribute batches do not support `JoinAndEval`, so never split there. Override this for
+        // same-attribute-key equality where the split is necessary for correctness.
+        let should_avoid_split_eval =
+            (both_sides_null_tolerant || self.record_type.is_attribute()) && !force_split_join;
 
         // Combining also needs a combinable scope and both operands to be datafusion leaf exprs so
         // they can be compared directly; otherwise each operand becomes its own join child.

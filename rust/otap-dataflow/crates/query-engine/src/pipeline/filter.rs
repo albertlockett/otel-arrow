@@ -6887,6 +6887,111 @@ mod test {
         );
     }
 
+    /// Scenario: same-attribute-key equality comparison where some records in the batch
+    /// have the attribute and others don't. The filter predicate `attributes["x"] ==
+    /// attributes["x"]` should keep all records, including those without the attribute
+    /// (null == null is true).
+    /// Guarantees: no records are incorrectly dropped by the filter when the same
+    /// attribute key appears on both sides of an equality comparison in a mixed-attribute batch.
+    #[tokio::test]
+    async fn test_filter_same_attribute_key_equality() {
+        let log_records = vec![
+            LogRecord::build()
+                .event_name("has_attr")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_string("value1"))])
+                .finish(),
+            LogRecord::build().event_name("no_attr").finish(),
+            LogRecord::build()
+                .event_name("has_attr2")
+                .attributes(vec![KeyValue::new("x", AnyValue::new_string("value2"))])
+                .finish(),
+        ];
+
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where attributes["x"] == attributes["x"]"#,
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &log_records
+        );
+    }
+
+    /// Scenario: same function applied to the same attribute key on both sides of an equality
+    /// comparison, e.g. `contains(attributes["x"], "foo") == contains(attributes["x"], "foo")`,
+    /// where some records have the attribute and others don't. Should keep all records
+    /// (null result from missing attribute matches null on the other side).
+    /// Guarantees: records without the attribute are retained when the same attribute-bound
+    /// function call appears on both sides of an equality comparison.
+    #[tokio::test]
+    async fn test_filter_same_attribute_contains_equality() {
+        let log_records = vec![
+            LogRecord::build()
+                .event_name("has_attr")
+                .attributes(vec![KeyValue::new(
+                    "x",
+                    AnyValue::new_string("hello foo world"),
+                )])
+                .finish(),
+            LogRecord::build().event_name("no_attr").finish(),
+            LogRecord::build()
+                .event_name("has_attr2")
+                .attributes(vec![KeyValue::new(
+                    "x",
+                    AnyValue::new_string("no match here"),
+                )])
+                .finish(),
+        ];
+
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where contains(attributes["x"], "foo") == contains(attributes["x"], "foo")"#,
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &log_records
+        );
+    }
+
+    /// Scenario: same function applied to the same attribute key on both sides of an equality
+    /// comparison, e.g. `substring(attributes["x"], 0, 3) == substring(attributes["x"], 0, 3)`,
+    /// where some records have the attribute and others don't. Should keep all records
+    /// (null result from missing attribute matches null on the other side).
+    /// Guarantees: records without the attribute are retained when the same attribute-bound
+    /// function call appears on both sides of an equality comparison.
+    #[tokio::test]
+    async fn test_filter_same_attribute_substring_equality() {
+        let log_records = vec![
+            LogRecord::build()
+                .event_name("has_attr")
+                .attributes(vec![KeyValue::new(
+                    "x",
+                    AnyValue::new_string("hello world"),
+                )])
+                .finish(),
+            LogRecord::build().event_name("no_attr").finish(),
+            LogRecord::build()
+                .event_name("has_attr2")
+                .attributes(vec![KeyValue::new(
+                    "x",
+                    AnyValue::new_string("foo bar baz"),
+                )])
+                .finish(),
+        ];
+
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where substring(attributes["x"], 0, 3) == substring(attributes["x"], 0, 3)"#,
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &log_records
+        );
+    }
+
     /// Scenario: `time_unix_nano < now()` with every field present, comparing a column against a
     /// zero-argument scalar function that references no column.
     /// Guarantees: the comparison is not split into a scoped join (which rejects the scalar

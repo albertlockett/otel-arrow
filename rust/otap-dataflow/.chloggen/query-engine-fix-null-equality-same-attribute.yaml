@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: query-engine
+note: "Fixed records being dropped when comparing attributes[x] == attributes[x] and x is missing (null == null now preserves the row)"
+issues: [5033]
+subtext: "When both sides of an equality comparison access the same attribute key, the query engine now uses the join path which correctly treats null == null as true, rather than the combined eval path which would filter out rows missing the key."
