@@ -102,11 +102,19 @@ type.
 | `is_monotonic` | Boolean | Whether the metric is monotonic |
 | `attributes` | Map | Metric-level attributes (metadata) |
 
+### Data point-level fields
+
+Metric data points expose their own fields and attributes that can be accessed
+inside an `apply data_points` pipeline -- see [Metrics Data Points](./metrics_data_points.md).
+Supported data point fields include `flags`, `time_unix_nano`,
+`start_time_unix_nano`, `int_value`, `double_value`, `sum`, `min`, `max`,
+`count`, and `attributes`.
+
 ### Future signal fields
 
 Support for additional OpenTelemetry structures is planned for the future,
-including metric data points, exemplars, span events, span links, and
-entities. These will become accessible in OPL as the query engine evolves.
+including span events, span links, and entities. These will become accessible
+in OPL as the query engine evolves.
 
 ## Attributes
 

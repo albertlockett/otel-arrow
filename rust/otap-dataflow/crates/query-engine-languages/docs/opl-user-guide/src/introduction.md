@@ -90,6 +90,9 @@ This guide covers the currently implemented OPL operators and functions:
 - [Attribute Operators](./attr_operators.md) -- renaming and removing
   attributes with `rename` and `remove`, and bulk-processing attributes
   with `apply`
+- [Metrics Data Points](./metrics_data_points.md) -- filtering and modifying
+  individual metric data points with `apply data_points`, and scaling metric
+  values with `scale_metric`
 - [Flow Control](./flow_control.md) -- conditional branching with
   `if`/`else if`/`else`, signal type checks with `is`, and routing
   output with `route_to`
