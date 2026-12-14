@@ -5519,7 +5519,6 @@ mod test {
     /// Guarantees: a record whose integer `body` is not equal to the other field is filtered out
     /// rather than matching because `body` was collapsed to a null string sub-field.
     #[tokio::test]
-    #[ignore = "pre-existing bug: see #5030 (also affects ==)"]
     async fn test_filter_case_insensitive_equals_body_preserves_type_tag() {
         let log_records = vec![
             LogRecord::build().body(AnyValue::new_int(42)).finish(),
@@ -5533,6 +5532,83 @@ mod test {
         let result =
             exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
 
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[log_records[1].clone()]
+        );
+    }
+
+    /// Scenario: a regular equals (`==`) compares `body` against another field when some records
+    /// hold a non-string `body`, so the value's type tag must distinguish them.
+    /// Guarantees: a record whose integer `body` is not equal to the other field is filtered out
+    /// rather than matching because `body` was collapsed to a null string sub-field.
+    #[tokio::test]
+    async fn test_filter_equals_body_preserves_type_tag() {
+        let log_records = vec![
+            LogRecord::build().body(AnyValue::new_int(42)).finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("x"))
+                .event_name("x")
+                .finish(),
+        ];
+
+        let query = "logs | where body == event_name";
+        let result =
+            exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
+
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[log_records[1].clone()]
+        );
+    }
+
+    /// Scenario: a regular equals (`==`) compares `body` against an empty string literal when
+    /// some records hold a non-string `body`, so the value's type tag must distinguish them.
+    /// Guarantees: a record whose integer `body` is not equal to the empty string is filtered out
+    /// rather than matching because `body` was collapsed to a null string sub-field.
+    #[tokio::test]
+    async fn test_filter_equals_body_empty_string_preserves_type_tag() {
+        let log_records = vec![
+            LogRecord::build().body(AnyValue::new_int(42)).finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("x"))
+                .event_name("x")
+                .finish(),
+        ];
+
+        let query = "logs | where body == \"\"";
+        let result =
+            exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
+
+        // Neither record matches: body=42 is not "", and body="x" is not ""
+        assert!(result.resource_logs.is_empty());
+    }
+
+    /// Scenario: a regular equals (`==`) compares an attribute value (`attributes["key"]`) against
+    /// another field when some records hold a non-string `attributes["key"]`, so the value's type
+    /// tag must distinguish them.
+    /// Guarantees: a record whose integer attribute value is not equal to the other field is
+    /// filtered out rather than matching because `value` was collapsed to a null string
+    /// sub-field.
+    #[tokio::test]
+    #[ignore = "pre-existing bug: see #5030"]
+    async fn test_filter_equals_attr_value_preserves_type_tag() {
+        let log_records = vec![
+            LogRecord::build()
+                .attributes(vec![KeyValue::new("key", AnyValue::new_int(42))])
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![KeyValue::new("key", AnyValue::new_string("x"))])
+                .event_name("x")
+                .finish(),
+        ];
+
+        let query = "logs | where attributes[\"key\"] == event_name";
+        let result =
+            exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
+
+        // Only record 2 matches: attr="x" == event_name="x". Record 1 should not match:
+        // attr=42 (integer) is not equal to the empty event_name.
         assert_eq!(
             &result.resource_logs[0].scope_logs[0].log_records,
             &[log_records[1].clone()]

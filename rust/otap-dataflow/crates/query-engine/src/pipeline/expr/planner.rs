@@ -2562,16 +2562,20 @@ fn rewrite_attr_value_column(planned: &mut PlannedOp, field_name: &str) {
 /// typed literal, rewrite the body side's DataFusion expression from `col("body")` to
 /// `col("body").field("str")` (or the appropriate sub-field based on the literal type).
 fn resolve_body_field_in_planned_ops(left: &mut PlannedOp, right: &mut PlannedOp) {
-    // body == literal: rewrite body
+    // body == literal: rewrite body only when the other side is actually a literal.
+    // For field-vs-field comparisons, leave body as the AnyValue struct so that
+    // the compare UDF can handle type-tag awareness correctly.
     if is_body_planned_op(left)
+        && is_literal_eval(right)
         && let Some(field_name) = get_literal_any_val_field(right)
     {
         rewrite_body_expr(left, field_name);
         return;
     }
 
-    // literal == body: rewrite body
+    // literal == body: rewrite body only when the other side is actually a literal.
     if is_body_planned_op(right)
+        && is_literal_eval(left)
         && let Some(field_name) = get_literal_any_val_field(left)
     {
         rewrite_body_expr(right, field_name);

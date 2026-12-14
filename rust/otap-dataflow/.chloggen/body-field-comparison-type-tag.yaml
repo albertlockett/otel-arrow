@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: query-engine
+note: Field-vs-field comparisons against `body` now correctly preserve the value's type tag instead of discarding it and collapsing to a null sub-field.
+issues:
+  - "5030"
