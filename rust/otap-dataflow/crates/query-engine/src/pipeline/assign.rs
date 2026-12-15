@@ -7039,16 +7039,10 @@ mod test {
 
     #[tokio::test]
     async fn test_assigning_to_resource_attributes_invalid_assignments() {
-        let logs_data = to_logs_data(vec![
-            LogRecord::build().event_name("event1").finish(),
-            LogRecord::build().event_name("event2").finish(),
-        ]);
-        let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
-
+        // ensure we can't assign from root
         let query = "logs | extend resource.attributes[\"y\"] = event_name";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input.clone()).await.unwrap_err();
+        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
         let err_msg = err.to_string();
         assert!(
             err_msg.contains(
@@ -7061,8 +7055,7 @@ mod test {
         // ensure we can't assign from attributes
         let query = "logs | extend resource.attributes[\"y\"] = attributes[\"x\"]";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input.clone()).await.unwrap_err();
+        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
         let err_msg = err.to_string();
         assert!(
             err_msg.contains("cannot assign data scope Attribute(Record(Signal), \"x\", []) to attributes NonRecord(ResourceAttrs)"),
@@ -7070,12 +7063,11 @@ mod test {
             err_msg
         );
 
-        // ensure we can't assign from attributes
+        // ensure we can't assign from scope attributes
         let query =
             "logs | extend resource.attributes[\"y\"] = instrumentation_scope.attributes[\"x\"]";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input.clone()).await.unwrap_err();
+        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
         let err_msg = err.to_string();
         assert!(
             err_msg.contains("cannot assign data scope Attribute(NonRecord(ScopeAttrs), \"x\", []) to attributes NonRecord(ResourceAttrs)"),
@@ -7087,8 +7079,7 @@ mod test {
         // expression requiring join
         let query = "logs | extend resource.attributes[\"y\"] = resource.attributes[\"x\"] * attributes[\"y\"]";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input.clone()).await.unwrap_err();
+        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
         let err_msg = err.to_string();
         assert!(
             err_msg.contains("cannot assign data scope Attribute(Record(Signal), \"y\", []) to attributes NonRecord(ResourceAttrs)"),
