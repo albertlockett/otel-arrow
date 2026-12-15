@@ -445,11 +445,7 @@ mod test {
         ];
 
         for query in invalid_renames {
-            let mut pipeline =
-                Pipeline::try_new(KqlParser::parse(query).unwrap().pipeline).unwrap();
-            let result = pipeline
-                .execute(OtapArrowRecords::Logs(Logs::default()))
-                .await;
+            let result = Pipeline::try_new(KqlParser::parse(query).unwrap().pipeline);
             let err = result.unwrap_err();
             assert!(
                 err.to_string()
@@ -466,11 +462,7 @@ mod test {
         ];
 
         for query in invalid_renames {
-            let mut pipeline =
-                Pipeline::try_new(OplParser::parse(query).unwrap().pipeline).unwrap();
-            let result = pipeline
-                .execute(OtapArrowRecords::Logs(Logs::default()))
-                .await;
+            let result = Pipeline::try_new(OplParser::parse(query).unwrap().pipeline);
             let err = result.unwrap_err();
             assert!(
                 err.to_string()

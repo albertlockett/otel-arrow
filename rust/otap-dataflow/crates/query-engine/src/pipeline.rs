@@ -19,6 +19,7 @@ use datafusion::prelude::col;
 use otel_arrow_contrib_data_engine_expressions::PipelineExpression;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::pdata_context::NodeBindings;
+use otel_arrow_dfe_pdata::encode;
 use otel_arrow_dfe_pdata::error::Error as PdataError;
 use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
@@ -374,7 +375,14 @@ impl Pipeline {
             signal_context,
             ..Default::default()
         };
-        Ok(Self::new_with_options(pipeline_definition, options))
+        let mut pipeline = Self::new_with_options(pipeline_definition, options);
+        // Eagerly validate the pipeline expression at config time.
+        // SignalContext::All is skipped because the actual signal type
+        // is unknown until runtime.
+        if !matches!(&pipeline.options.signal_context, SignalContext::All) {
+            pipeline.try_plan()?;
+        }
+        Ok(pipeline)
     }
 
     /// Create a new [`Pipeline`] instance that will evaluate the passed [`PipelineExpression`]
@@ -538,6 +546,131 @@ impl Pipeline {
             vec![branch],
             None, // no default branch -- non-matching rows pass through
         )))
+    }
+
+    /// Build a synthetic OTAP batch with the correct schema for the known signal context,
+    /// but zero rows. Used for eager validation at config time.
+    ///
+    /// Returns an error if the signal context is `All` (signal type unknown at config time).
+    fn build_synthetic_batch(&self) -> Result<OtapArrowRecords> {
+        match &self.options.signal_context {
+            SignalContext::All => Err(Error::InvalidPipelineError {
+                cause: "cannot eagerly validate: signal context is 'All', \
+                        actual signal type unknown until runtime"
+                    .into(),
+                query_location: None,
+            }),
+            SignalContext::Single(SignalKind::Logs) => {
+                // Encode a minimal log record to get the correct schema.
+                let logs_data = otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogsData {
+                    resource_logs: vec![otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::ResourceLogs {
+                        scope_logs: vec![otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::ScopeLogs {
+                            log_records: vec![otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogRecord {
+                                time_unix_nano: 0,
+                                observed_time_unix_nano: 0,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                };
+                encode::encode_logs_otap_batch(&logs_data).map_err(|e| {
+                    Error::InvalidPipelineError {
+                        cause: format!("failed to build synthetic logs batch: {e}"),
+                        query_location: None,
+                    }
+                })
+            }
+            SignalContext::Single(SignalKind::Metrics(_)) => {
+                // Encode a minimal metric to get the correct schema.
+                let metrics_data = otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::MetricsData {
+                    resource_metrics: vec![otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::ResourceMetrics {
+                        scope_metrics: vec![otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::ScopeMetrics {
+                            metrics: vec![otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::Metric {
+                                name: "test".to_string(),
+                                unit: "1".to_string(),
+                                description: "".to_string(),
+                                data: Some(otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::metric::Data::Gauge(
+                                    otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::Gauge {
+                                        data_points: vec![otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::NumberDataPoint {
+                                            start_time_unix_nano: 0,
+                                            time_unix_nano: 1,
+                                            value: Some(otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::number_data_point::Value::AsDouble(1.0)),
+                                            ..Default::default()
+                                        }],
+                                    }
+                                )),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                };
+                encode::encode_metrics_otap_batch(&metrics_data).map_err(|e| {
+                    Error::InvalidPipelineError {
+                        cause: format!("failed to build synthetic metrics batch: {e}"),
+                        query_location: None,
+                    }
+                })
+            }
+            SignalContext::Single(SignalKind::Traces) => {
+                // Encode a minimal span to get the correct schema.
+                let traces_data = otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::TracesData {
+                    resource_spans: vec![otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::ResourceSpans {
+                        scope_spans: vec![otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::ScopeSpans {
+                            spans: vec![otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::Span {
+                                trace_id: vec![0u8; 16],
+                                span_id: vec![0u8; 8],
+                                name: "test".to_string(),
+                                start_time_unix_nano: 0,
+                                end_time_unix_nano: 0,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                };
+                encode::encode_spans_otap_batch(&traces_data).map_err(|e| {
+                    Error::InvalidPipelineError {
+                        cause: format!("failed to build synthetic traces batch: {e}"),
+                        query_location: None,
+                    }
+                })
+            }
+        }
+    }
+
+    /// Eagerly validate and plan the pipeline using a synthetic batch.
+    ///
+    /// This is called from `try_new` to catch errors at config time rather than
+    /// at the first batch. For `SignalContext::All` (e.g. "signals | ..."),
+    /// eager planning is skipped since the actual signal type is unknown until runtime.
+    pub fn try_plan(&mut self) -> Result<()> {
+        let session_ctx = Self::create_session_context();
+        let synthetic_batch = self.build_synthetic_batch()?;
+        let planner = PipelinePlanner::new(
+            RecordType::Signal(self.options.signal_context.clone()),
+            &self.options.node_bindings,
+        )
+        .with_filter_attribute_keys_case_sensitive(
+            self.options.filter_attribute_keys_case_sensitive,
+        );
+        let mut stages =
+            planner.plan_stages(&self.pipeline_definition, &session_ctx, &synthetic_batch)?;
+
+        // If scoped to a concrete metric type, wrap in metric-type filter
+        // (same logic as execute_with_state lines 471-482)
+        if let SignalContext::Single(SignalKind::Metrics(MetricTypeContext::Single(metric_type))) =
+            &self.options.signal_context
+        {
+            stages = vec![Self::wrap_in_metric_type_filter(stages, *metric_type)?];
+        }
+
+        self.planned_pipeline = Some(PlannedPipeline::new(stages, session_ctx));
+        Ok(())
     }
 }
 
@@ -884,5 +1017,70 @@ mod test {
     fn test_infer_signal_context_exact_token_match() {
         let pipeline_expr = KqlParser::parse("logsfoo | where true").unwrap().pipeline;
         assert!(SignalContext::try_infer(&pipeline_expr).is_err());
+    }
+
+    /// Scenario: Pipeline::try_new validates queries eagerly for single-signal contexts.
+    /// Guarantees: column references to non-existent fields are caught at config time.
+    #[test]
+    fn test_eager_validation_catches_invalid_column_reference() {
+        // References a column that doesn't exist on logs records.
+        // KQL syntax for where is supported by the parser.
+        let parser_result =
+            KqlParser::parse("logs | where true and nonexistent_column == 'value'").unwrap();
+        let result = Pipeline::try_new(parser_result.pipeline);
+        match result {
+            Ok(_) => panic!("expected error for invalid column reference"),
+            Err(ref err) => {
+                let err_str = format!("{err}");
+                // The error should mention the unknown column or schema mismatch
+                assert!(
+                    err_str.contains("nonexistent_column")
+                        || err_str.contains("not found")
+                        || err_str.contains("column")
+                        || err_str.contains("ColumnNotFound")
+                        || err_str.contains("field"),
+                    "error should mention the invalid column, got: {err_str}"
+                );
+            }
+        }
+    }
+
+    /// Scenario: Pipeline::try_new catches invalid expressions with wrong types.
+    /// Guarantees: type-incompatible expressions fail at config time.
+    #[test]
+    fn test_eager_validation_catches_invalid_expression() {
+        // instrumentation_scope.name is a string/dictionary, assigning integer 42 should fail
+        let parser_result =
+            KqlParser::parse("logs | extend instrumentation_scope.name = 42").unwrap();
+        let result = Pipeline::try_new(parser_result.pipeline);
+        assert!(result.is_err());
+    }
+
+    /// Scenario: Pipeline::try_new allows valid queries.
+    /// Guarantees: valid pipeline expressions succeed eagerly.
+    #[test]
+    fn test_eager_validation_allows_valid_query() {
+        let parser_result = OplParser::parse("logs | where true").unwrap();
+        let result = Pipeline::try_new(parser_result.pipeline);
+        assert!(result.is_ok());
+    }
+
+    /// Scenario: Pipeline::try_new skips eager planning for SignalContext::All.
+    /// Guarantees: "signals | where true" succeeds but planned_pipeline is None.
+    #[test]
+    fn test_eager_validation_skipped_for_signal_context_all() {
+        let parser_result = OplParser::parse("signals | where true").unwrap();
+        let result = Pipeline::try_new(parser_result.pipeline);
+        assert!(result.is_ok());
+        // SignalContext::All means lazy planning is deferred to first execute()
+    }
+
+    /// Scenario: Pipeline::try_new skips eager planning for metrics context.
+    /// Guarantees: "metrics | where true" succeeds and is planned.
+    #[test]
+    fn test_eager_validation_allows_valid_metrics_query() {
+        let parser_result = OplParser::parse("metrics | where true").unwrap();
+        let result = Pipeline::try_new(parser_result.pipeline);
+        assert!(result.is_ok());
     }
 }

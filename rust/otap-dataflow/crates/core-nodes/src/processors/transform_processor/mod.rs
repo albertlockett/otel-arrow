@@ -221,10 +221,6 @@ impl TransformProcessor {
             }
         };
 
-        // TODO: it would be nice if we could validate that the pipeline expr is supported by the
-        // query engine here. Currently, validation happens lazily when the first batch is seen.
-        // https://github.com/open-telemetry/otel-arrow/issues/1634
-
         let mut execution_state = ExecutionState::new();
         execution_state.set_extension::<RouterExtType>(Box::new(RouterImpl::new()));
 

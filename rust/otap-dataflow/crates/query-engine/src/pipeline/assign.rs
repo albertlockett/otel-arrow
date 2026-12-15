@@ -4198,13 +4198,9 @@ mod test {
 
     #[tokio::test]
     async fn test_struct_str_assign_fails_from_smaller_struct_str() {
-        let logs_data = to_logs_data(vec![LogRecord::build().event_name("event1").finish()]);
-        let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
-
         let query = "logs | extend resource.schema_url = instrumentation_scope.name";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input).await.unwrap_err();
+        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
         assert!(
             err.to_string()
                 .contains("cannot assign data scope RootParent(Scope) to struct column resource"),
@@ -4215,13 +4211,9 @@ mod test {
 
     #[tokio::test]
     async fn test_struct_str_assign_fails_from_root_str() {
-        let logs_data = to_logs_data(vec![LogRecord::build().event_name("event1").finish()]);
-        let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
-
         let query = "logs | extend instrumentation_scope.name = event_name";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input).await.unwrap_err();
+        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
         assert!(
             err.to_string()
                 .contains("cannot assign data scope Record(Signal) to struct column scope"),
@@ -4294,13 +4286,9 @@ mod test {
 
     #[tokio::test]
     async fn test_struct_str_assign_fails_from_smaller_attribute() {
-        let logs_data = to_logs_data(vec![LogRecord::build().event_name("event1").finish()]);
-        let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
-
         let query = "logs | extend resource.schema_url = instrumentation_scope.attributes[\"key\"]";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input).await.unwrap_err();
+        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
         assert!(
             err.to_string().contains(
                 "cannot assign data scope Attribute(NonRecord(ScopeAttrs), \"key\", []) to struct column resource"
@@ -4386,13 +4374,9 @@ mod test {
     }
 
     async fn test_struct_col_assign_fails_on_wrong_type<P: Parser>() {
-        let logs_data = to_logs_data(vec![LogRecord::build().finish()]);
-        let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
-
         let query = "logs | extend instrumentation_scope.name = 42";
         let pipeline_expr = P::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input).await.unwrap_err();
+        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
         assert!(
             err.to_string()
                 .contains("cannot assign expression of type AnyInt to type String"),
