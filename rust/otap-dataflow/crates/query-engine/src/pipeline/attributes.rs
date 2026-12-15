@@ -445,8 +445,10 @@ mod test {
         ];
 
         for query in invalid_renames {
-            let result = Pipeline::try_new(KqlParser::parse(query).unwrap().pipeline);
-            let err = result.unwrap_err();
+            let pipeline_expr = KqlParser::parse(query).unwrap().pipeline;
+            let Err(err) = Pipeline::try_new(pipeline_expr) else {
+                panic!("expected error for invalid rename");
+            };
             assert!(
                 err.to_string()
                     .contains("Invalid attribute transform: Duplicate key in rename target")
@@ -462,8 +464,10 @@ mod test {
         ];
 
         for query in invalid_renames {
-            let result = Pipeline::try_new(OplParser::parse(query).unwrap().pipeline);
-            let err = result.unwrap_err();
+            let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+            let Err(err) = Pipeline::try_new(pipeline_expr) else {
+                panic!("expected error for invalid rename");
+            };
             assert!(
                 err.to_string()
                     .contains("Invalid attribute transform: Duplicate key in rename target")

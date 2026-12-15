@@ -364,6 +364,11 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// Return the signal context for this pipeline.
+    pub fn signal_context(&self) -> &SignalContext {
+        &self.options.signal_context
+    }
+
     /// Create a new [`Pipeline`] instance that will evaluate the passed [`PipelineExpression`].
     ///
     /// # Errors
@@ -687,10 +692,14 @@ mod test {
     use otel_arrow_dfe_pdata::OtlpProtoBytes;
     use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
     use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
-    use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{LogRecord, LogsData};
+    use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::InstrumentationScope;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{
+        LogRecord, LogsData, ResourceLogs, ScopeLogs,
+    };
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
         Gauge, Metric, MetricsData, Sum,
     };
+    use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
     use otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::TracesData;
     use otel_arrow_dfe_pdata::testing::round_trip::{
         otap_to_otlp, otlp_to_otap, to_otap_logs, to_otap_metrics,
@@ -1082,5 +1091,61 @@ mod test {
         let parser_result = OplParser::parse("metrics | where true").unwrap();
         let result = Pipeline::try_new(parser_result.pipeline);
         assert!(result.is_ok());
+    }
+
+    /// Scenario: Pipeline with SignalContext::All runs correctly after lazy planning.
+    /// Guarantees: signals | if (is Log) { where event_name == "critical" } works when
+    /// the first batch triggers deferred planning.
+    #[tokio::test]
+    async fn test_lazy_planning_fallback_for_signal_context_all() {
+        // The `if (is Log)` branch narrows the RecordType to Logs, so event_name
+        // is valid even though the outer pipeline is `signals`.
+        let parser_result =
+            OplParser::parse("signals | if (is Log) { where event_name == \"critical\" }").unwrap();
+        let mut pipeline = Pipeline::try_new(parser_result.pipeline).unwrap();
+
+        let logs_data = LogsData {
+            resource_logs: vec![ResourceLogs::new(
+                Resource::default(),
+                vec![ScopeLogs::new(
+                    InstrumentationScope::default(),
+                    vec![
+                        LogRecord::build().event_name("info").finish(),
+                        LogRecord::build().event_name("critical").finish(),
+                    ],
+                )],
+            )],
+        };
+        let otap_batch = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
+
+        let result = pipeline.execute(otap_batch).await.unwrap();
+        let logs_result = otap_to_logs_data(result);
+
+        assert_eq!(
+            logs_result.resource_logs[0].scope_logs[0].log_records.len(),
+            1
+        );
+        assert_eq!(
+            logs_result.resource_logs[0].scope_logs[0].log_records[0].event_name,
+            "critical"
+        );
+    }
+
+    /// Scenario: Pipeline::try_new catches a query that is structurally invalid.
+    /// Guarantees: an expression where the LHS of an assignment is not a valid
+    /// target column is rejected during eager planning.
+    #[test]
+    fn test_eager_validation_catches_invalid_operator() {
+        // Assigning a non-column expression (arithmetic on two columns) to a literal
+        // column target is not allowed in the pipeline expression language.
+        // The planner rejects this because the assignment target must be a single
+        // column reference, not a composite expression.
+        let parser_result =
+            OplParser::parse("logs | extend x = attributes[\"a\"] + attributes[\"b\"]").unwrap();
+        let result = Pipeline::try_new(parser_result.pipeline);
+        assert!(
+            result.is_err(),
+            "expected config-time error for invalid assignment target"
+        );
     }
 }

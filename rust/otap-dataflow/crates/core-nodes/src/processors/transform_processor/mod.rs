@@ -10,8 +10,6 @@
 //! The configuration may change in the future and support for various transformation query is
 //! still being developed.
 //!
-//! ToDo: Detect unsupported pipelines at config time instead of run time.
-//!
 //! # Ack/Nack behaviour
 //!
 //! Some transformations may split the batch into multiple outbound batches (notably when the
@@ -169,7 +167,10 @@ impl TransformProcessor {
                     filter_attribute_keys_case_sensitive,
                     node_bindings,
                 };
-                let pipeline = Pipeline::new_with_options(pipeline_expr, options);
+                let mut pipeline = Pipeline::new_with_options(pipeline_expr, options);
+                if !matches!(pipeline.signal_context(), SignalContext::All) {
+                    pipeline.try_plan().map_err(map_pipeline_err)?;
+                }
                 (vec![Transform { pipeline }], TransformLanguage::Kql)
             }
             Query::OplQuery(query) => {
@@ -183,7 +184,10 @@ impl TransformProcessor {
                     filter_attribute_keys_case_sensitive,
                     node_bindings,
                 };
-                let pipeline = Pipeline::new_with_options(pipeline_expr, options);
+                let mut pipeline = Pipeline::new_with_options(pipeline_expr, options);
+                if !matches!(pipeline.signal_context(), SignalContext::All) {
+                    pipeline.try_plan().map_err(map_pipeline_err)?;
+                }
                 (vec![Transform { pipeline }], TransformLanguage::Opl)
             }
             Query::Ottl(ottl_config) => {
@@ -211,9 +215,10 @@ impl TransformProcessor {
                             signal_context: SignalContext::Single(signal_kind),
                             node_bindings: Arc::clone(&node_bindings),
                         };
-                        transforms.push(Transform {
-                            pipeline: Pipeline::new_with_options(pipeline_expr, pipeline_options),
-                        })
+                        let mut pipeline =
+                            Pipeline::new_with_options(pipeline_expr, pipeline_options);
+                        pipeline.try_plan().map_err(map_pipeline_err)?;
+                        transforms.push(Transform { pipeline })
                     }
                 }
 
@@ -1127,70 +1132,23 @@ mod test {
             .validate(|_ctx| async move {});
     }
 
-    /// Scenario: An OPL query assigns an integer to a string field and fails during execution.
-    /// Guarantees: The processor returns the query error and exports one classified failed operation.
+    /// Scenario: An OPL query assigns an integer to a string field and fails at config
+    /// time due to eager validation.
+    /// Guarantees: the transform processor constructor rejects the query before any
+    /// batch is processed.
     #[test]
-    fn test_query_execution_error_reports_failure_attributes() {
+    fn test_invalid_query_rejected_at_config_time() {
         let runtime = TestRuntime::<OtapPdata>::new();
-        let telemetry_registry = runtime.metrics_registry();
-        let metrics_reporter = runtime.metrics_reporter();
-        let processor =
-            try_create_with_opl_query("logs | extend instrumentation_scope.name = 42", &runtime)
-                .expect("created processor");
-
-        runtime
-            .set_processor(processor)
-            .run_test(|mut ctx| async move {
-                let input = to_otap_logs(vec![LogRecord::build().event_name("event").finish()]);
-                let error = ctx
-                    .process(Message::PData(OtapPdata::new_default(input.into())))
-                    .await
-                    .expect_err("query execution should fail");
-                assert!(
-                    error
-                        .to_string()
-                        .contains("Error executing query engine pipeline"),
-                    "unexpected transform error: {error}"
-                );
-
-                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
-                    metrics_reporter,
-                }))
-                .await
-                .expect("collect transform metrics");
-            })
-            .validate(|_ctx| async move {
-                telemetry_registry
-                    .flush_pending_metrics()
-                    .await
-                    .expect("flush transform metrics");
-
-                let points = transform_metric_points(&telemetry_registry);
-                assert_eq!(
-                    transform_metric_value(
-                        &points,
-                        "operations",
-                        &[
-                            ("language", "opl"),
-                            ("signal", "logs"),
-                            ("outcome", "failure"),
-                        ],
-                    ),
-                    Some(1)
-                );
-                assert_eq!(
-                    transform_metric_value(
-                        &points,
-                        "failures",
-                        &[
-                            ("language", "opl"),
-                            ("signal", "logs"),
-                            ("error.type", "query_execution"),
-                        ],
-                    ),
-                    Some(1)
-                );
-            });
+        let result =
+            try_create_with_opl_query("logs | extend instrumentation_scope.name = 42", &runtime);
+        let Err(err) = result else {
+            panic!("expected config-time error for type mismatch, got Ok");
+        };
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("cannot assign expression of type AnyInt to type String"),
+            "unexpected error message: {err_msg}"
+        );
     }
 
     /// Helper to run a transform processor with the given OTTL log statements over one batch
@@ -1750,18 +1708,20 @@ mod test {
         // Regression test for https://github.com/open-telemetry/otel-arrow/issues/3209:
         // leading whitespace (including newlines) must not break signal-type detection.
         let runtime = TestRuntime::<OtapPdata>::new();
+        // Use fields valid for each signal: event_name (logs), name (traces spans),
+        // and schema_url (common to all, safe for signals)
         for query in [
-            "  logs | where name == \"foo\"",
+            "  logs | where event_name == \"foo\"",
             "\n\ttraces | where name == \"foo\"",
-            "  metrics | where name == \"foo\"",
-            " \n signals | where name == \"foo\"",
+            "  metrics | where schema_url == \"foo\"",
+            " \n signals | where schema_url == \"foo\"",
         ] {
             let _processor = try_create_with_kql_query(query, &runtime)
                 .expect("created processor despite leading whitespace");
         }
 
         // also exercise the OPL path, which shares SignalScope::try_from
-        let _opl = try_create_with_opl_query("  logs | where name == \"foo\"", &runtime)
+        let _opl = try_create_with_opl_query("  logs | where event_name == \"foo\"", &runtime)
             .expect("created OPL processor despite leading whitespace");
     }
 
@@ -4360,5 +4320,25 @@ mod test {
                 };
             })
             .validate(|_ctx| async move {});
+    }
+
+    /// Scenario: Creating a transform processor with an invalid OPL query (type mismatch)
+    /// fails at construction time, not when the first batch is processed.
+    /// Guarantees: `try_create_with_opl_query` returns an error when the pipeline
+    /// expression assigns an incompatible type.
+    #[test]
+    fn test_invalid_pipeline_is_config_time_error() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let result =
+            try_create_with_opl_query("logs | extend instrumentation_scope.name = 42", &runtime);
+        let Err(err) = result else {
+            panic!("expected config-time error for type mismatch, got Ok");
+        };
+        assert!(
+            err.to_string()
+                .contains("cannot assign expression of type AnyInt to type String"),
+            "unexpected error message: {}",
+            err
+        );
     }
 }

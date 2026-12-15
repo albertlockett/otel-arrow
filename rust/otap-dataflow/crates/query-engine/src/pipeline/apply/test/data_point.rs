@@ -2043,12 +2043,16 @@ async fn test_change_number_data_point_to_int() {
 
 /// Scenario: assign metric data points with a field name which is not valid
 /// Guarantees: an error explaining why the pipeline cannot be evaluated is produced
-#[tokio::test]
-async fn test_assign_metrics_data_point_invalid_field_name() {
+/// at config time (eager validation catches invalid assignments).
+#[test]
+fn test_assign_metrics_data_point_invalid_field_name() {
     let query = "metrics | apply data_points { set invalid_field = 5 }";
-    let error = evaluate_query_on_gauge(query, None, None, Some(5))
-        .await
-        .unwrap_err();
+    let pipeline_expr = OplParser::parse_with_options(query, default_parser_options())
+        .unwrap()
+        .pipeline;
+    let Err(error) = Pipeline::try_new(pipeline_expr) else {
+        panic!("expected error for invalid field assignment");
+    };
 
     let err_message = error.to_string();
     assert!(
@@ -2060,12 +2064,16 @@ async fn test_assign_metrics_data_point_invalid_field_name() {
 /// Scenario: assign metric data points with a field name which is only valid on some data point
 /// types but not all
 /// Guarantees: an error explaining why the pipeline cannot be evaluated is produced
-#[tokio::test]
-async fn test_assign_metrics_data_point_invalid_field_name_for_all_dp_types() {
+/// at config time (eager validation catches invalid assignments).
+#[test]
+fn test_assign_metrics_data_point_invalid_field_name_for_all_dp_types() {
     let query = "metrics | apply data_points { set int_value = 5 }";
-    let error = evaluate_query_on_gauge(query, None, None, Some(5))
-        .await
-        .unwrap_err();
+    let pipeline_expr = OplParser::parse_with_options(query, default_parser_options())
+        .unwrap()
+        .pipeline;
+    let Err(error) = Pipeline::try_new(pipeline_expr) else {
+        panic!("expected error for invalid field assignment");
+    };
 
     let err_message = error.to_string();
     assert!(
@@ -2077,12 +2085,16 @@ async fn test_assign_metrics_data_point_invalid_field_name_for_all_dp_types() {
 /// Scenario: assign metric data points with a field name which is not valid for the specified
 /// data piont type
 /// Guarantees: an error explaining why the pipeline cannot be evaluated is produced
-#[tokio::test]
-async fn test_assign_metrics_data_point_invalid_field_name_single_dp_type() {
+/// at config time (eager validation catches invalid assignments).
+#[test]
+fn test_assign_metrics_data_point_invalid_field_name_single_dp_type() {
     let query = "gauges | apply data_points { set sum = 5 }";
-    let error = evaluate_query_on_gauge(query, None, None, Some(5))
-        .await
-        .unwrap_err();
+    let pipeline_expr = OplParser::parse_with_options(query, default_parser_options())
+        .unwrap()
+        .pipeline;
+    let Err(error) = Pipeline::try_new(pipeline_expr) else {
+        panic!("expected error for invalid field assignment");
+    };
 
     let err_message = error.to_string();
     assert!(
@@ -2977,25 +2989,12 @@ async fn test_not_supported_queries_return_error() {
     ];
 
     for test_case in test_cases {
-        let metrics = vec![
-            Metric::build()
-                .data_gauge(Gauge {
-                    data_points: vec![
-                        NumberDataPoint::build()
-                            .attributes(vec![KeyValue::new("x", AnyValue::new_int(3))])
-                            .finish(),
-                    ],
-                })
-                .finish(),
-        ];
-
         let pipeline_expr =
             OplParser::parse_with_options(test_case.query, default_parser_options())
                 .unwrap()
                 .pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let input_batch = otlp_to_otap(&OtlpProtoMessage::Metrics(to_metrics_data(metrics)));
-        if pipeline.execute(input_batch).await.is_ok() {
+        // Eager validation now catches these unsupported pipelines at config time.
+        if Pipeline::try_new(pipeline_expr).is_ok() {
             panic!(
                 "unexpectedly did not produce error for query {:?}",
                 test_case.query

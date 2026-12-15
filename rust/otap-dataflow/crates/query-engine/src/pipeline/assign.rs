@@ -4200,7 +4200,9 @@ mod test {
     async fn test_struct_str_assign_fails_from_smaller_struct_str() {
         let query = "logs | extend resource.schema_url = instrumentation_scope.name";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for struct assign");
+        };
         assert!(
             err.to_string()
                 .contains("cannot assign data scope RootParent(Scope) to struct column resource"),
@@ -4213,7 +4215,9 @@ mod test {
     async fn test_struct_str_assign_fails_from_root_str() {
         let query = "logs | extend instrumentation_scope.name = event_name";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for struct assign");
+        };
         assert!(
             err.to_string()
                 .contains("cannot assign data scope Record(Signal) to struct column scope"),
@@ -4288,7 +4292,9 @@ mod test {
     async fn test_struct_str_assign_fails_from_smaller_attribute() {
         let query = "logs | extend resource.schema_url = instrumentation_scope.attributes[\"key\"]";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for struct assign");
+        };
         assert!(
             err.to_string().contains(
                 "cannot assign data scope Attribute(NonRecord(ScopeAttrs), \"key\", []) to struct column resource"
@@ -4376,7 +4382,9 @@ mod test {
     async fn test_struct_col_assign_fails_on_wrong_type<P: Parser>() {
         let query = "logs | extend instrumentation_scope.name = 42";
         let pipeline_expr = P::parse(query).unwrap().pipeline;
-        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for type assign");
+        };
         assert!(
             err.to_string()
                 .contains("cannot assign expression of type AnyInt to type String"),
@@ -7042,7 +7050,9 @@ mod test {
         // ensure we can't assign from root
         let query = "logs | extend resource.attributes[\"y\"] = event_name";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for resource attributes assign");
+        };
         let err_msg = err.to_string();
         assert!(
             err_msg.contains(
@@ -7055,7 +7065,9 @@ mod test {
         // ensure we can't assign from attributes
         let query = "logs | extend resource.attributes[\"y\"] = attributes[\"x\"]";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for resource attributes assign");
+        };
         let err_msg = err.to_string();
         assert!(
             err_msg.contains("cannot assign data scope Attribute(Record(Signal), \"x\", []) to attributes NonRecord(ResourceAttrs)"),
@@ -7067,7 +7079,9 @@ mod test {
         let query =
             "logs | extend resource.attributes[\"y\"] = instrumentation_scope.attributes[\"x\"]";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for resource attributes assign");
+        };
         let err_msg = err.to_string();
         assert!(
             err_msg.contains("cannot assign data scope Attribute(NonRecord(ScopeAttrs), \"x\", []) to attributes NonRecord(ResourceAttrs)"),
@@ -7079,7 +7093,9 @@ mod test {
         // expression requiring join
         let query = "logs | extend resource.attributes[\"y\"] = resource.attributes[\"x\"] * attributes[\"y\"]";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let err = Pipeline::try_new(pipeline_expr).unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for resource attributes assign");
+        };
         let err_msg = err.to_string();
         assert!(
             err_msg.contains("cannot assign data scope Attribute(Record(Signal), \"y\", []) to attributes NonRecord(ResourceAttrs)"),
@@ -7088,18 +7104,14 @@ mod test {
         );
     }
 
-    #[tokio::test]
-    async fn test_assigning_to_scope_attributes_invalid_assignments() {
-        let logs_data = to_logs_data(vec![
-            LogRecord::build().event_name("event1").finish(),
-            LogRecord::build().event_name("event2").finish(),
-        ]);
-        let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
-
+    #[test]
+    fn test_assigning_to_scope_attributes_invalid_assignments() {
+        // Eager validation now catches invalid scope attribute assignments at config time.
         let query = "logs | extend instrumentation_scope.attributes[\"y\"] = event_name";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input.clone()).await.unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for invalid scope attribute assignment");
+        };
         let err_msg = err.to_string();
         assert!(
             err_msg.contains(
@@ -7112,8 +7124,9 @@ mod test {
         // ensure we can't assign from attributes
         let query = "logs | extend instrumentation_scope.attributes[\"y\"] = attributes[\"x\"]";
         let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
-        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
-        let err = pipeline.execute(input.clone()).await.unwrap_err();
+        let Err(err) = Pipeline::try_new(pipeline_expr) else {
+            panic!("expected error for invalid scope attribute assignment");
+        };
         let err_msg = err.to_string();
         assert!(
             err_msg.contains(
