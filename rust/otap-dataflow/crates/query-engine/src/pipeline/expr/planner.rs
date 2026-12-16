@@ -393,162 +393,13 @@ impl<'a> ExprPlanner<'a> {
             LogicalExpression::And(and_expr) => {
                 let left = self.plan_logical(and_expr.get_left(), functions)?;
                 let right = self.plan_logical(and_expr.get_right(), functions)?;
-                let left_planned = PlannedOp {
-                    expr: left,
-                    expr_type: ExprLogicalType::Boolean,
-                    requires_dict_downcast: false,
-                };
-                let right_planned = PlannedOp {
-                    expr: right,
-                    expr_type: ExprLogicalType::Boolean,
-                    requires_dict_downcast: false,
-                };
-
-                let combined_scope = try_combine_scopes(&left_planned, &right_planned);
-                let left = left_planned.expr;
-                let right = right_planned.expr;
-                if let Some(combined_scope) = combined_scope
-                    && !matches!(combined_scope, DataScope::AttributesAll(_))
-                    && left.is_df_eval_expr()
-                    && right.is_df_eval_expr()
-                {
-                    let downcast_dicts =
-                        leaf_requires_dict_downcast(&left) || leaf_requires_dict_downcast(&right);
-                    let left_expr =
-                        left.into_df_eval_expr()
-                            .ok_or_else(|| Error::InvalidPipelineError {
-                                cause: "invalid input to and".into(),
-                                query_location: None,
-                            })?;
-                    let right_expr =
-                        right
-                            .into_df_eval_expr()
-                            .ok_or_else(|| Error::InvalidPipelineError {
-                                cause: "invalid input to and".into(),
-                                query_location: None,
-                            })?;
-                    Ok(ScopedExpr::Eval {
-                        scope: combined_scope,
-                        eval: LeafEval::new_df_expr(left_expr.and(right_expr), downcast_dicts)?,
-                    })
-                } else {
-                    let mut align_children_to_root = false;
-                    if let (
-                        DataScope::AttributesAll(left_attrs_id),
-                        DataScope::AttributesAll(right_attrs_id),
-                    ) = (
-                        left.effective_value_scope(&self.record_type)?.as_ref(),
-                        right.effective_value_scope(&self.record_type)?.as_ref(),
-                    ) {
-                        if left_attrs_id == right_attrs_id {
-                            // most performant way to "and" the results of the children exprs
-                            // is to create a bitmap of the parent_ids passing each side then
-                            // combine the bitmaps
-                            return Ok(ScopedExpr::BitmapAnd(Box::new(left), Box::new(right)));
-                        } else {
-                            // here we're "and"ing the results of filters on attributes, but the
-                            // parent_id columns represent different IDs, so we can't "and" the
-                            // bitmaps. We set `align_children_to_root` because it's just the most
-                            // performant way to line up the results of the filters on each side in
-                            // join eval
-                            align_children_to_root = true;
-                        }
-                    }
-
-                    Ok(ScopedExpr::JoinAndEval {
-                        children: vec![left, right],
-                        eval: LeafEval::new_df_expr(
-                            col(arg_column_name(0)).and(col(arg_column_name(1))),
-                            false,
-                        )?,
-                        kind: if align_children_to_root {
-                            JoinKind::Outer
-                        } else {
-                            JoinKind::Inner
-                        },
-                        missing_data: MissingDataBehavior::PropagateNone,
-                        short_circuit: Some(ShortCircuitStrategy::And),
-                    })
-                }
+                self.build_boolean_combination(left, right, BooleanCombination::And)
             }
 
             LogicalExpression::Or(or_expr) => {
                 let left = self.plan_logical(or_expr.get_left(), functions)?;
                 let right = self.plan_logical(or_expr.get_right(), functions)?;
-                let left_planned = PlannedOp {
-                    expr: left,
-                    expr_type: ExprLogicalType::Boolean,
-                    requires_dict_downcast: false,
-                };
-                let right_planned = PlannedOp {
-                    expr: right,
-                    expr_type: ExprLogicalType::Boolean,
-                    requires_dict_downcast: false,
-                };
-                let combined_scope = try_combine_scopes(&left_planned, &right_planned);
-                let left = left_planned.expr;
-                let right = right_planned.expr;
-
-                if let Some(combined_scope) = combined_scope
-                    && !matches!(combined_scope, DataScope::AttributesAll(_))
-                    && left.is_df_eval_expr()
-                    && right.is_df_eval_expr()
-                {
-                    let downcast_dicts =
-                        leaf_requires_dict_downcast(&left) || leaf_requires_dict_downcast(&right);
-                    let left_expr =
-                        left.into_df_eval_expr()
-                            .ok_or_else(|| Error::InvalidPipelineError {
-                                cause: "invalid input to or".into(),
-                                query_location: None,
-                            })?;
-                    let right_expr =
-                        right
-                            .into_df_eval_expr()
-                            .ok_or_else(|| Error::InvalidPipelineError {
-                                cause: "invalid input to or".into(),
-                                query_location: None,
-                            })?;
-                    Ok(ScopedExpr::Eval {
-                        scope: combined_scope,
-                        eval: LeafEval::new_df_expr(left_expr.or(right_expr), downcast_dicts)?,
-                    })
-                } else {
-                    let left_scope = left.effective_value_scope(&self.record_type)?;
-                    let right_scope = right.effective_value_scope(&self.record_type)?;
-
-                    // If both sides are AttributesAll with the same ID, the most
-                    // performant path is a bitmap OR over parent_ids.
-                    if let (
-                        DataScope::AttributesAll(left_attrs_id),
-                        DataScope::AttributesAll(right_attrs_id),
-                    ) = (left_scope.as_ref(), right_scope.as_ref())
-                        && left_attrs_id == right_attrs_id
-                    {
-                        return Ok(ScopedExpr::BitmapOr(Box::new(left), Box::new(right)));
-                    }
-
-                    // When either side is attribute-scoped, align children to root
-                    // so that root rows without the attribute get null (not dropped
-                    // by an inner join).
-                    let align_children_to_root =
-                        left_scope.attrs_id().is_some() || right_scope.attrs_id().is_some();
-
-                    Ok(ScopedExpr::JoinAndEval {
-                        children: vec![left, right],
-                        eval: LeafEval::new_df_expr(
-                            col(arg_column_name(0)).or(col(arg_column_name(1))),
-                            false,
-                        )?,
-                        kind: if align_children_to_root {
-                            JoinKind::Outer
-                        } else {
-                            JoinKind::Inner
-                        },
-                        missing_data: MissingDataBehavior::PropagateNone,
-                        short_circuit: Some(ShortCircuitStrategy::Or),
-                    })
-                }
+                self.build_boolean_combination(left, right, BooleanCombination::Or)
             }
 
             LogicalExpression::Not(not_expr) => {
@@ -579,10 +430,12 @@ impl<'a> ExprPlanner<'a> {
                 }
 
                 let inner = self.plan_logical(inner_expr, functions)?;
-                let is_attrs_all_scope = matches!(
-                    inner.effective_value_scope(&self.record_type)?.as_ref(),
-                    DataScope::AttributesAll(_)
-                );
+                // Folding `not()` into a leaf is only unsafe when that leaf reads the raw
+                // `AttributesAll` batch (negation would apply per attribute row, not per
+                // record). A `JoinAndEval` produces a record-aligned result, so folding is
+                // safe there; `eval_scope` returns `None` for it, yielding `false` here.
+                let is_attrs_all_scope =
+                    matches!(inner.eval_scope(), Some(DataScope::AttributesAll(_)));
                 Ok(match inner {
                     ScopedExpr::Eval { scope, eval } => match eval {
                         LeafEval::DatafusionExpr {
@@ -1383,12 +1236,8 @@ impl<'a> ExprPlanner<'a> {
         // the OTAP engine to a columnar value, then evaluate DataFusion on single column batch.
         let value = self.plan_scalar(value_expr, functions)?;
         if !value.expr.is_df_eval_expr() {
-            return match value
-                .expr
-                .effective_value_scope(&self.record_type)?
-                .as_ref()
-            {
-                DataScope::Attribute(attrs_id, key, path) => {
+            return match value.expr.eval_scope() {
+                Some(DataScope::Attribute(attrs_id, key, path)) => {
                     Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
                         scope: DataScope::Attribute(*attrs_id, key.clone(), path.clone()),
                         eval: LeafEval::new_df_expr_with_key_case(
@@ -2151,87 +2000,6 @@ impl ScopedExpr {
         match self {
             Self::Eval { scope, .. } => Some(scope),
             _ => None,
-        }
-    }
-
-    /// returns the scope of the data that would be produced if this Expr was evaluated to
-    /// produce a scoped value
-    ///
-    /// # Arguments
-    /// - `record_type` - the root record type for which the expression would be evaluated.
-    pub(crate) fn effective_value_scope(
-        &self,
-        record_type: &RecordType,
-    ) -> Result<Cow<'_, DataScope>> {
-        match self {
-            Self::Eval { scope, .. } => Ok(Cow::Borrowed(scope)),
-            Self::JoinAndEval { children, kind, .. } => {
-                if children.is_empty() {
-                    return Err(Error::InvalidPipelineError {
-                        cause:
-                            "Error computing expr scope. invalid join eval passed with no children"
-                                .into(),
-                        query_location: None,
-                    });
-                }
-
-                if *kind == JoinKind::Outer {
-                    let record_scope = match record_type {
-                        RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
-                        _ => RecordScope::Signal,
-                    };
-                    return Ok(Cow::Owned(DataScope::Record(record_scope)));
-                }
-
-                let mut curr_scope = children[0].effective_value_scope(record_type)?;
-
-                // compute the data scope of what will be produced when the children are join:
-                for child in children.iter().skip(1) {
-                    let next_scope = child.effective_value_scope(record_type)?;
-                    curr_scope = match (curr_scope.as_ref(), next_scope.as_ref()) {
-                        (_, DataScope::StaticScalar | DataScope::AttributesAll(_)) => curr_scope,
-                        (DataScope::StaticScalar | DataScope::AttributesAll(_), _) => next_scope,
-                        (
-                            DataScope::Attribute(left_attrs_id, _, _),
-                            DataScope::Attribute(right_attrs_id, _, _),
-                        ) => {
-                            if left_attrs_id == right_attrs_id {
-                                curr_scope
-                            } else if is_one_to_many(left_attrs_id, right_attrs_id) {
-                                next_scope
-                            } else {
-                                curr_scope
-                            }
-                        }
-                        (
-                            DataScope::Record(_) | DataScope::RootParent(_),
-                            DataScope::Attribute(_, _, _),
-                        ) => curr_scope,
-                        (
-                            DataScope::Attribute(attr_id, _, _),
-                            DataScope::Record(_) | DataScope::RootParent(_),
-                        ) => match attr_id {
-                            AttributesIdentifier::Record(_) => curr_scope,
-                            AttributesIdentifier::NonRecord(_) => next_scope,
-                        },
-
-                        // rest always have record alignment
-                        (DataScope::Record(_), DataScope::Record(_)) => curr_scope,
-                        (DataScope::RootParent(_), DataScope::Record(_)) => curr_scope,
-                        (DataScope::Record(_), DataScope::RootParent(_)) => curr_scope,
-                        (DataScope::RootParent(_), DataScope::RootParent(_)) => curr_scope,
-                    }
-                }
-
-                Ok(curr_scope)
-            }
-            Self::BitmapAnd(_, _) | Self::BitmapOr(_, _) | Self::BitmapNot(_) => {
-                let record_scope = match record_type {
-                    RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
-                    _ => RecordScope::Signal,
-                };
-                Ok(Cow::Owned(DataScope::Record(record_scope)))
-            }
         }
     }
 

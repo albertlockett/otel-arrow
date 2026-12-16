@@ -199,6 +199,41 @@ impl ScopedExpr {
                     })),
                 }
             }
+            // A `JoinAndEval` whose children all read the same attributes batch (e.g. two
+            // predicates on the same attribute set combined with AND/OR) is a single-batch
+            // evaluation: no join is needed because every child is already aligned to the
+            // provided batch. We evaluate each child on the batch, assemble the results into
+            // the combiner's arg columns, and run the combiner on that single batch.
+            Self::JoinAndEval {
+                children,
+                eval:
+                    LeafEval::DatafusionExpr {
+                        logical_expr,
+                        physical_expr,
+                        ..
+                    },
+                ..
+            } => {
+                let num_rows = attrs_record_batch.num_rows();
+                let mut fields = Vec::with_capacity(children.len());
+                let mut columns = Vec::with_capacity(children.len());
+                for (i, child) in children.iter_mut().enumerate() {
+                    let child_result = child.evaluate_on_attrs_batch(attrs_record_batch, eval_ctx)?;
+                    let child_array = child_result.into_array(num_rows)?;
+                    fields.push(Field::new(
+                        arg_column_name(i),
+                        child_array.data_type().clone(),
+                        true,
+                    ));
+                    columns.push(child_array);
+                }
+                let arg_batch = RecordBatch::try_new_with_options(
+                    Arc::new(Schema::new(fields)),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+                )?;
+                evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &arg_batch)
+            }
             _ => Err(Error::InvalidPipelineError {
                 cause: "only Eval(DatafusionExpr) can be evaluated on a provided batch".into(),
                 query_location: None,
@@ -357,11 +392,22 @@ pub(super) fn join_and_eval_value(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> Result<Option<ScopedValue>> {
-    // Phase 1: derive the previous flag behavior from the two orthogonal enums so the
-    // control flow below is behavior-identical. `Outer` corresponds to the old
-    // `align_children_to_record`, and `ProjectNull` corresponds to the old
-    // `default_null_children` (the only variant that injected a null placeholder).
-    let align_children_to_record = kind == JoinKind::Outer;
+    // Whether to align attribute children to the root record before combining. This is a
+    // runtime decision, read from the planned intent and the node shape rather than a
+    // separate planner flag:
+    //
+    // - `kind == Outer` is the planned intent for expressions that must preserve root rows
+    //   even when a child is absent or attribute-scoped (equality comparison, coalesce,
+    //   is_null).
+    // - A boolean AND/OR (any node carrying a `short_circuit` strategy) over an
+    //   attribute-scoped child must also preserve root rows, so that a root row missing the
+    //   attribute is not dropped by an inner join. The actual alignment below only fires for
+    //   children whose evaluated scope is attribute-scoped, so enabling it here for every
+    //   boolean combination is a no-op for non-attribute children.
+    let align_children_to_record = kind == JoinKind::Outer || short_circuit.is_some();
+
+    // `ProjectNull` is the only missing-data behavior that injects a null placeholder for an
+    // absent child; the others substitute a boolean or propagate `None`.
     let default_null_children = missing_data == MissingDataBehavior::ProjectNull;
 
     // evaluate all children
