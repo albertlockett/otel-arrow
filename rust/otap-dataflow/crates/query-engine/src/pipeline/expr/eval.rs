@@ -44,8 +44,9 @@ use crate::pipeline::expr::bitmap::combine_scope;
 use crate::pipeline::expr::join::{JoinInput, join, multi_join};
 use crate::pipeline::expr::types::MetricDataPointType;
 use crate::pipeline::expr::{
-    ChildRecordKind, DataScope, LeafEval, RecordScope, SCALAR_RECORD_BATCH_INPUT, ScopedExpr,
-    ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+    ChildRecordKind, DataScope, JoinKind, LeafEval, MissingDataBehaviour, RecordScope,
+    SCALAR_RECORD_BATCH_INPUT, ScopedExpr, ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME,
+    arg_column_name,
 };
 use crate::pipeline::id_mask::IdMask;
 use crate::pipeline::planner::AttributesIdentifier;
@@ -141,14 +142,14 @@ impl ScopedExpr {
             Self::JoinAndEval {
                 children,
                 eval,
-                default_null_children,
-                align_children_to_record,
+                join_kind,
+                missing_data,
                 short_circuit,
             } => join_and_eval_value(
                 children.as_mut_slice(),
                 eval,
-                *default_null_children,
-                *align_children_to_record,
+                join_kind,
+                missing_data,
                 short_circuit.as_ref(),
                 otap_batch,
                 eval_ctx,
@@ -350,8 +351,8 @@ pub(super) fn eval_datafusion_expr_value(
 pub(super) fn join_and_eval_value(
     children: &mut [ScopedExpr],
     eval: &mut LeafEval,
-    default_null_children: bool,
-    align_children_to_record: bool,
+    join_kind: &JoinKind,
+    missing_data: &MissingDataBehaviour,
     short_circuit: Option<&ShortCircuitStrategy>,
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
@@ -360,72 +361,15 @@ pub(super) fn join_and_eval_value(
     let num_children = children.len();
     let mut child_results = Vec::with_capacity(num_children);
     for i in 0..num_children {
-        let result = match children[i].execute_as_value(otap_batch, eval_ctx)? {
-            Some(mut result) => {
-                // maybe align children to root if configured. We skip alignment for scalar results
-                // because it's handled by the join below
-                if align_children_to_record && matches!(result.values, ColumnarValue::Array(_)) {
-                    // result = pre_join_align_to_record(result, otap_batch)?;
-                    if let DataScope::Attribute(attrs_id, _, _)
-                    | DataScope::AttributesAll(attrs_id) = result.scope
-                    {
-                        result = align_attrs_to_record(result, attrs_id, otap_batch, eval_ctx)?
-                    }
-                }
-                result
-            }
+        let result: ScopedValue = match children[i].execute_as_value(otap_batch, eval_ctx)? {
+            Some(result) => align_value_to_record_v2(result, otap_batch, eval_ctx),
             None => {
-                if default_null_children {
-                    // When children are aligned to the records, an absent child is a null for
-                    // every record. Using a null column with the records' row order (rather
-                    // than a null scalar) keeps the join input aligned even if every child is
-                    // absent.
-                    match eval_ctx.record_batch(otap_batch) {
-                        Some((record_rb, record_scope)) if align_children_to_record => {
-                            ScopedValue::new(
-                                ColumnarValue::Array(Arc::new(NullArray::new(
-                                    record_rb.num_rows(),
-                                ))),
-                                record_scope,
-                                record_rb,
-                            )
-                        }
-                        _ => ScopedValue::new_scalar(ScalarValue::Null),
+                match missing_data {
+                    MissingDataBehaviour::PropagateMissing => return Ok(None),
+                    MissingDataBehaviour::Return(sv) => {
+                        return Ok(Some(ScopedValue::new_scalar(sv.clone())));
                     }
-                } else if let Some((strategy, default)) =
-                    short_circuit.and_then(|s| s.absent_child_default().map(|d| (s, d)))
-                {
-                    // The short-circuit strategy can handle absent children (e.g. OR
-                    // treats absent data as "no match"/false). For the 2-child OR
-                    // case we skip the join entirely and return the other child's
-                    // result directly.
-                    if num_children == 2
-                        && matches!(
-                            strategy,
-                            ShortCircuitStrategy::Or | ShortCircuitStrategy::NotOr
-                        )
-                    {
-                        // The other child is either already evaluated (in
-                        // child_results) or is the next child to evaluate.
-                        let other = if let Some(sv) = child_results.into_iter().next() {
-                            Some(sv)
-                        } else {
-                            children[i + 1].execute_as_value(otap_batch, eval_ctx)?
-                        };
-                        return resolve_or_with_absent_child(
-                            other,
-                            default,
-                            align_children_to_record,
-                            strategy,
-                            otap_batch,
-                            eval_ctx,
-                        );
-                    }
-                    // Otherwise, fall back to substituting the identity value and
-                    // proceeding through the join.
-                    default
-                } else {
-                    return Ok(None); // if any child is absent, the whole expression is null
+                    MissingDataBehaviour::Project(sv) => ScopedValue::new_scalar(sv.clone()),
                 }
             }
         };
@@ -1426,6 +1370,22 @@ pub fn align_attrs_to_record(
             } else {
                 Ok(value)
             }
+        }
+    }
+}
+
+fn align_value_to_record_v2(
+    value: ScopedValue,
+    otap_batch: &OtapArrowRecords,
+    eval_ctx: &EvalContext<'_>,
+) -> ScopedValue {
+    match eval_ctx.data_point_type {
+        Some(dp_type) => {
+            todo!()
+        }
+        None => {
+            let root_rb = otap_batch.root_record_batch().unwrap();
+            align_value_to_record(value, RecordScope::Signal, root_rb, otap_batch).unwrap()
         }
     }
 }

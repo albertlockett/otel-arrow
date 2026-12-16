@@ -12,10 +12,10 @@ use arrow::datatypes::DataType;
 use datafusion::functions::core::coalesce::CoalesceFunc;
 use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::string::{concat, concat_ws, replace};
+use datafusion::logical_expr::ScalarUDFImpl;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, ScalarUDF, col, lit, not};
-use datafusion::logical_expr::{ScalarUDFImpl, cast};
 use datafusion::scalar::ScalarValue;
 use otel_arrow_contrib_data_engine_expressions::{
     BinaryMathematicalScalarExpression, BooleanValue, CaptureTextScalarExpression,
@@ -34,7 +34,6 @@ use regex::Regex;
 
 use crate::error::{Error, Result};
 use crate::pipeline::expr::batch::SignalTypePredicate;
-use crate::pipeline::expr::join::is_one_to_many;
 use crate::pipeline::expr::planner::func::{
     BatchEvalFuncDef, DataFusionFunctionDef, FunctionDefinition,
 };
@@ -43,16 +42,16 @@ use crate::pipeline::expr::types::{
     nested_struct_field_type, root_field_type,
 };
 use crate::pipeline::expr::{
-    ChildRecordKind, DataScope, LeafEval, RecordScope, RootParentStruct, ScopedExpr,
-    ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+    ChildRecordKind, DataScope, JoinKind, LeafEval, MissingDataBehaviour, RecordScope,
+    RootParentStruct, ScopedExpr, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
 use crate::pipeline::functions::compare::CompareFunc;
 use crate::pipeline::functions::expr_fn::contains;
 use crate::pipeline::functions::is_type::IsTypeFunc;
 use crate::pipeline::functions::regex_match::RegexMatchFunc;
 use crate::pipeline::functions::{arity_range, regexp_substr, substring};
-use crate::pipeline::planner::{AttributesIdentifier, ColumnAccessor, RecordType};
-use crate::pipeline::project::{Projection, ProjectionOptions};
+use crate::pipeline::planner::{ColumnAccessor, RecordType};
+use crate::pipeline::project::Projection;
 
 pub(crate) mod func;
 
@@ -314,18 +313,32 @@ impl<'a> ExprPlanner<'a> {
                     arg_exprs.push(end);
                 }
 
-                let (df_args, scope, eval_scope, dict_downcast) =
-                    self.plan_function_args(arg_exprs.into_iter(), functions)?;
+                let children = arg_exprs
+                    .iter()
+                    .map(|arg| {
+                        self.plan_scalar(arg, functions)
+                            .map(|planed_op| planed_op.expr)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+
+                let arg_col_exprs: Vec<Expr> = (0..children.len())
+                    .map(|i| col(arg_column_name(i)))
+                    .collect();
+                let expr = ScopedExpr::JoinAndEval {
+                    children,
+                    eval: LeafEval::new_df_expr(
+                        Expr::ScalarFunction(ScalarFunction::new_udf(substring(), arg_col_exprs)),
+                        false,
+                    )?,
+                    join_kind: JoinKind::Inner,
+                    missing_data: MissingDataBehaviour::PropagateMissing,
+                    short_circuit: None,
+                };
 
                 Ok(PlannedOp {
-                    expr: self.build_eval_or_join(
-                        Expr::ScalarFunction(ScalarFunction::new_udf(substring(), df_args)),
-                        scope,
-                        eval_scope,
-                        dict_downcast,
-                    )?,
+                    expr,
                     expr_type: ExprLogicalType::String,
-                    requires_dict_downcast: dict_downcast,
+                    requires_dict_downcast: false,
                 })
             }
 
@@ -404,68 +417,18 @@ impl<'a> ExprPlanner<'a> {
                     requires_dict_downcast: false,
                 };
 
-                let combined_scope = try_combine_scopes(&left_planned, &right_planned);
                 let left = left_planned.expr;
                 let right = right_planned.expr;
-                if let Some(combined_scope) = combined_scope
-                    && !matches!(combined_scope, DataScope::AttributesAll(_))
-                    && left.is_df_eval_expr()
-                    && right.is_df_eval_expr()
-                {
-                    let downcast_dicts =
-                        leaf_requires_dict_downcast(&left) || leaf_requires_dict_downcast(&right);
-                    let left_expr =
-                        left.into_df_eval_expr()
-                            .ok_or_else(|| Error::InvalidPipelineError {
-                                cause: "invalid input to and".into(),
-                                query_location: None,
-                            })?;
-                    let right_expr =
-                        right
-                            .into_df_eval_expr()
-                            .ok_or_else(|| Error::InvalidPipelineError {
-                                cause: "invalid input to and".into(),
-                                query_location: None,
-                            })?;
-                    Ok(ScopedExpr::Eval {
-                        scope: combined_scope,
-                        eval: LeafEval::new_df_expr(left_expr.and(right_expr), downcast_dicts)?,
-                    })
-                } else {
-                    let mut align_children_to_root = false;
-                    if let (
-                        DataScope::AttributesAll(left_attrs_id),
-                        DataScope::AttributesAll(right_attrs_id),
-                    ) = (
-                        left.effective_value_scope(&self.record_type)?.as_ref(),
-                        right.effective_value_scope(&self.record_type)?.as_ref(),
-                    ) {
-                        if left_attrs_id == right_attrs_id {
-                            // most performant way to "and" the results of the children exprs
-                            // is to create a bitmap of the parent_ids passing each side then
-                            // combine the bitmaps
-                            return Ok(ScopedExpr::BitmapAnd(Box::new(left), Box::new(right)));
-                        } else {
-                            // here we're "and"ing the results of filters on attributes, but the
-                            // parent_id columns represent different IDs, so we can't "and" the
-                            // bitmaps. We set `align_children_to_root` because it's just the most
-                            // performant way to line up the results of the filters on each side in
-                            // join eval
-                            align_children_to_root = true;
-                        }
-                    }
-
-                    Ok(ScopedExpr::JoinAndEval {
-                        children: vec![left, right],
-                        eval: LeafEval::new_df_expr(
-                            col(arg_column_name(0)).and(col(arg_column_name(1))),
-                            false,
-                        )?,
-                        align_children_to_record: align_children_to_root,
-                        default_null_children: false,
-                        short_circuit: Some(ShortCircuitStrategy::And),
-                    })
-                }
+                Ok(ScopedExpr::JoinAndEval {
+                    children: vec![left, right],
+                    eval: LeafEval::new_df_expr(
+                        col(arg_column_name(0)).and(col(arg_column_name(1))),
+                        false,
+                    )?,
+                    join_kind: JoinKind::Inner,
+                    missing_data: MissingDataBehaviour::Return(ScalarValue::Boolean(Some(false))),
+                    short_circuit: Some(ShortCircuitStrategy::And),
+                })
             }
 
             LogicalExpression::Or(or_expr) => {
@@ -481,66 +444,19 @@ impl<'a> ExprPlanner<'a> {
                     expr_type: ExprLogicalType::Boolean,
                     requires_dict_downcast: false,
                 };
-                let combined_scope = try_combine_scopes(&left_planned, &right_planned);
                 let left = left_planned.expr;
                 let right = right_planned.expr;
 
-                if let Some(combined_scope) = combined_scope
-                    && !matches!(combined_scope, DataScope::AttributesAll(_))
-                    && left.is_df_eval_expr()
-                    && right.is_df_eval_expr()
-                {
-                    let downcast_dicts =
-                        leaf_requires_dict_downcast(&left) || leaf_requires_dict_downcast(&right);
-                    let left_expr =
-                        left.into_df_eval_expr()
-                            .ok_or_else(|| Error::InvalidPipelineError {
-                                cause: "invalid input to or".into(),
-                                query_location: None,
-                            })?;
-                    let right_expr =
-                        right
-                            .into_df_eval_expr()
-                            .ok_or_else(|| Error::InvalidPipelineError {
-                                cause: "invalid input to or".into(),
-                                query_location: None,
-                            })?;
-                    Ok(ScopedExpr::Eval {
-                        scope: combined_scope,
-                        eval: LeafEval::new_df_expr(left_expr.or(right_expr), downcast_dicts)?,
-                    })
-                } else {
-                    let left_scope = left.effective_value_scope(&self.record_type)?;
-                    let right_scope = right.effective_value_scope(&self.record_type)?;
-
-                    // If both sides are AttributesAll with the same ID, the most
-                    // performant path is a bitmap OR over parent_ids.
-                    if let (
-                        DataScope::AttributesAll(left_attrs_id),
-                        DataScope::AttributesAll(right_attrs_id),
-                    ) = (left_scope.as_ref(), right_scope.as_ref())
-                        && left_attrs_id == right_attrs_id
-                    {
-                        return Ok(ScopedExpr::BitmapOr(Box::new(left), Box::new(right)));
-                    }
-
-                    // When either side is attribute-scoped, align children to root
-                    // so that root rows without the attribute get null (not dropped
-                    // by an inner join).
-                    let align_children_to_root =
-                        left_scope.attrs_id().is_some() || right_scope.attrs_id().is_some();
-
-                    Ok(ScopedExpr::JoinAndEval {
-                        children: vec![left, right],
-                        eval: LeafEval::new_df_expr(
-                            col(arg_column_name(0)).or(col(arg_column_name(1))),
-                            false,
-                        )?,
-                        align_children_to_record: align_children_to_root,
-                        default_null_children: false,
-                        short_circuit: Some(ShortCircuitStrategy::Or),
-                    })
-                }
+                Ok(ScopedExpr::JoinAndEval {
+                    children: vec![left, right],
+                    eval: LeafEval::new_df_expr(
+                        col(arg_column_name(0)).or(col(arg_column_name(1))),
+                        false,
+                    )?,
+                    join_kind: JoinKind::Outer,
+                    missing_data: MissingDataBehaviour::Project(ScalarValue::Boolean(Some(false))),
+                    short_circuit: Some(ShortCircuitStrategy::Or),
+                })
             }
 
             LogicalExpression::Not(not_expr) => {
@@ -571,10 +487,6 @@ impl<'a> ExprPlanner<'a> {
                 }
 
                 let inner = self.plan_logical(inner_expr, functions)?;
-                let is_attrs_all_scope = matches!(
-                    inner.effective_value_scope(&self.record_type)?.as_ref(),
-                    DataScope::AttributesAll(_)
-                );
                 Ok(match inner {
                     ScopedExpr::Eval { scope, eval } => match eval {
                         LeafEval::DatafusionExpr {
@@ -585,7 +497,7 @@ impl<'a> ExprPlanner<'a> {
                             eval_anyval_as_struct,
                             attr_key_case_sensitive,
                             missing_data_passes,
-                        } if !is_attrs_all_scope => ScopedExpr::Eval {
+                        } => ScopedExpr::Eval {
                             scope,
                             eval: LeafEval::DatafusionExpr {
                                 logical_expr: not(logical_expr),
@@ -602,10 +514,10 @@ impl<'a> ExprPlanner<'a> {
                     ScopedExpr::JoinAndEval {
                         children,
                         eval,
-                        default_null_children,
-                        align_children_to_record,
+                        join_kind,
+                        missing_data,
                         short_circuit,
-                    } if !is_attrs_all_scope => match eval {
+                    } => match eval {
                         LeafEval::DatafusionExpr {
                             logical_expr,
                             physical_expr: _,
@@ -616,8 +528,9 @@ impl<'a> ExprPlanner<'a> {
                             missing_data_passes,
                         } => ScopedExpr::JoinAndEval {
                             children,
-                            default_null_children,
-                            align_children_to_record,
+                            join_kind,
+                            // TOOD this might not be right - should be inverted IO think
+                            missing_data,
                             short_circuit: short_circuit.map(|s| s.invert()),
                             eval: LeafEval::DatafusionExpr {
                                 logical_expr: not(logical_expr),
@@ -632,8 +545,9 @@ impl<'a> ExprPlanner<'a> {
                         _ => ScopedExpr::BitmapNot(Box::new(ScopedExpr::JoinAndEval {
                             children,
                             eval,
-                            default_null_children,
-                            align_children_to_record,
+                            join_kind,
+                            // TOOD this might not be right - should be inverted IO think
+                            missing_data,
                             short_circuit,
                         })),
                     },
@@ -691,8 +605,21 @@ impl<'a> ExprPlanner<'a> {
             }
         };
 
-        let expr = self.build_binary_expr(left, operator, right, true)?;
-
+        // otherwise evaluate both sides as OTAP query-engine exprs and join the results
+        let expr = ScopedExpr::JoinAndEval {
+            children: vec![left.expr, right.expr],
+            join_kind: JoinKind::Inner,
+            short_circuit: None,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            eval: LeafEval::new_df_expr(
+                Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(col(arg_column_name(0))),
+                    operator,
+                    Box::new(col(arg_column_name(1))),
+                )),
+                true,
+            )?,
+        };
         Ok(PlannedOp {
             expr,
             expr_type,
@@ -705,14 +632,14 @@ impl<'a> ExprPlanner<'a> {
         coalesce_expr: &CoalesceScalarExpression,
         functions: &[PipelineFunction],
     ) -> Result<PlannedOp> {
-        let (df_args, args_scope, data_scope, _) =
-            self.plan_function_args(coalesce_expr.get_expressions().iter(), functions)?;
-
+        let arg_col_exprs: Vec<Expr> = (0..coalesce_expr.get_expressions().len())
+            .map(|i| col(arg_column_name(i)))
+            .collect();
         // DataFusion's `coalesce` UDF does not support direct physical evaluation; the optimizer
         // rewrites it via `CoalesceFunc::simplify`. Reuse that implementation here.
         let coalesce_func = CoalesceFunc::new();
         let simplify_result = coalesce_func
-            .simplify(df_args, &SimplifyContext::default())
+            .simplify(arg_col_exprs, &SimplifyContext::default())
             .map_err(Error::from)?;
 
         let case_expr = match simplify_result {
@@ -725,29 +652,26 @@ impl<'a> ExprPlanner<'a> {
             }
         };
 
-        let mut expr = self.build_eval_or_join(case_expr, args_scope, data_scope, true)?;
-        if let ScopedExpr::JoinAndEval {
-            align_children_to_record,
-            default_null_children,
-            ..
-        } = &mut expr
-        {
-            *align_children_to_record = true;
-            // An argument absent from the whole batch (e.g. an attribute key no record has) is
-            // null for every record, so a later argument can still provide the value.
-            *default_null_children = true;
-        } else if let ScopedExpr::Eval {
-            eval: LeafEval::DatafusionExpr {
-                projection_opts, ..
-            },
-            ..
-        } = &mut expr
-        {
-            // Likewise, when the arguments share one scope, an optional column (e.g. no record
-            // has a body) or an attribute absent from the whole batch is null for every record
-            // rather than making the whole result absent.
-            projection_opts.default_null_columns = true;
-        }
+        let children = coalesce_expr
+            .get_expressions()
+            .iter()
+            .map(|arg| {
+                self.plan_scalar(arg, functions)
+                    .map(|planed_op| planed_op.expr)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let expr = ScopedExpr::JoinAndEval {
+            children,
+            eval: LeafEval::new_df_expr_with_key_case(
+                case_expr,
+                true,
+                self.attr_key_case_sensitive,
+            )?,
+            join_kind: JoinKind::Outer,
+            missing_data: MissingDataBehaviour::Project(ScalarValue::Null),
+            short_circuit: None,
+        };
 
         Ok(PlannedOp {
             expr,
@@ -823,6 +747,7 @@ impl<'a> ExprPlanner<'a> {
         let invoke_arg_exprs = invoke_expr.get_arguments();
         let num_args = invoke_arg_exprs.len();
 
+        // check we've bee supplied the correct number of args
         if let Some(arity_range) = arity_range(&df_udf.scalar_udf.signature().type_signature)
             && !arity_range.contains(&num_args)
         {
@@ -838,143 +763,44 @@ impl<'a> ExprPlanner<'a> {
                 query_location: Some(invoke_expr.get_query_location().clone()),
             });
         }
-
-        let (arg_exprs, args_scope, data_scope, source_dict_downcast) = if invoke_arg_exprs
-            .is_empty()
-        {
-            // For zero-arg functions (e.g. `uuid_v4()`, `uuid_v7()`), evaluate against the
-            // root batch so that volatile UDFs produce one value per row rather than a single
-            // scalar that gets broadcast across rows.
-            (
-                Vec::new(),
-                FunctionArgScope::Combined(DataScope::Record(self.record_scope())),
-                Some(DataScope::Record(self.record_scope())),
-                false,
-            )
-        } else {
-            let scalar_arg_exprs = invoke_arg_exprs
-                .iter()
-                .map(|arg| match arg {
-                    InvokeFunctionArgument::Scalar(scalar_expr) => Ok(scalar_expr),
-                    InvokeFunctionArgument::MutableValue(_) => Err(Error::NotYetSupportedError {
-                        message:
-                            "Mutable value as function argument not yet supported in expression"
-                                .into(),
-                    }),
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            self.plan_function_args(scalar_arg_exprs.into_iter(), functions)?
-        };
-
-        let mut logical_expr =
-            Expr::ScalarFunction(ScalarFunction::new_udf(df_udf.scalar_udf, arg_exprs));
-
-        if let Some(data_type) = df_udf.cast_result_to {
-            logical_expr = cast(logical_expr, data_type);
-        }
-
-        let dict_downcast = source_dict_downcast || df_udf.requires_dict_downcast;
-
-        Ok(PlannedOp {
-            expr: self.build_eval_or_join(logical_expr, args_scope, data_scope, dict_downcast)?,
-            expr_type: df_udf.return_type,
-            requires_dict_downcast: dict_downcast,
-        })
-    }
-
-    /// Plan a list of scalar expression arguments and determine scope combinability.
-    ///
-    /// Returns:
-    /// - `Vec<Expr>`: the DataFusion expressions for each argument (either raw or
-    ///   col("arg_N") references for multi-join)
-    /// - `FunctionArgScope`: whether all args share a scope or require multi-join
-    /// - `bool`: dict_downcast
-    fn plan_function_args<'expr>(
-        &self,
-        arg_exprs: impl Iterator<Item = &'expr ScalarExpression>,
-        functions: &[PipelineFunction],
-    ) -> Result<(Vec<Expr>, FunctionArgScope, Option<DataScope>, bool)> {
-        let planned_args: Vec<PlannedOp> = arg_exprs
-            .map(|arg| self.plan_scalar(arg, functions))
+        let scalar_arg_exprs = invoke_arg_exprs
+            .iter()
+            .map(|arg| match arg {
+                InvokeFunctionArgument::Scalar(scalar_expr) => Ok(scalar_expr),
+                InvokeFunctionArgument::MutableValue(_) => Err(Error::NotYetSupportedError {
+                    message: "Mutable value as function argument not yet supported in expression"
+                        .into(),
+                }),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let children = scalar_arg_exprs
+            .iter()
+            .map(|arg| {
+                self.plan_scalar(arg, functions)
+                    .map(|planed_op| planed_op.expr)
+            })
             .collect::<Result<Vec<_>>>()?;
 
-        if planned_args.is_empty() {
-            return Ok((
-                Vec::new(),
-                FunctionArgScope::Combined(DataScope::StaticScalar),
-                None,
-                false,
-            ));
-        }
+        let arg_col_exprs: Vec<Expr> = (0..children.len())
+            .map(|i| col(arg_column_name(i)))
+            .collect();
 
-        // check if all arguments can be combined into a single scope
-        let mut combined_scope: Option<DataScope> = None;
-        let mut all_combinable = true;
-        let mut dict_downcast = false;
+        let logical_expr =
+            Expr::ScalarFunction(ScalarFunction::new_udf(df_udf.scalar_udf, arg_col_exprs));
 
-        for arg in &planned_args {
-            dict_downcast |= arg.requires_dict_downcast;
+        let expr = ScopedExpr::JoinAndEval {
+            children,
+            eval: LeafEval::new_df_expr(logical_expr, false)?,
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+        };
 
-            let arg_scope = match arg.expr.eval_scope() {
-                Some(scope) => scope,
-                None => {
-                    all_combinable = false;
-                    break;
-                }
-            };
-
-            // "combined" execution also means we pass all the args into the same datafusion
-            // udf invocation Expr, so if any arg will be evaluated as something other than a
-            // datafusion Expr (like a BatchEval), we can't combine the args into one df Expr.
-            if arg.expr.as_df_eval_expr_ref().is_none() {
-                all_combinable = false;
-                break;
-            }
-
-            combined_scope = match combined_scope.take() {
-                None => Some(arg_scope.clone()),
-                Some(existing) => {
-                    if existing.can_combine(arg_scope) {
-                        Some(if !existing.is_scalar() {
-                            existing
-                        } else {
-                            arg_scope.clone()
-                        })
-                    } else {
-                        all_combinable = false;
-                        break;
-                    }
-                }
-            };
-        }
-
-        if all_combinable {
-            let scope = combined_scope.unwrap_or(DataScope::StaticScalar);
-            let df_exprs = planned_args
-                .into_iter()
-                .filter_map(|a| a.expr.into_df_eval_expr())
-                .collect();
-
-            Ok((
-                df_exprs,
-                FunctionArgScope::Combined(scope.clone()),
-                Some(scope),
-                dict_downcast,
-            ))
-        } else {
-            let arg_col_exprs: Vec<Expr> = (0..planned_args.len())
-                .map(|i| col(arg_column_name(i)))
-                .collect();
-            let children = planned_args.into_iter().map(|a| a.expr).collect();
-
-            Ok((
-                arg_col_exprs,
-                FunctionArgScope::Join(children),
-                None,
-                dict_downcast,
-            ))
-        }
+        Ok(PlannedOp {
+            expr,
+            expr_type: df_udf.return_type,
+            requires_dict_downcast: df_udf.requires_dict_downcast,
+        })
     }
 
     fn plan_text_expr(
@@ -1003,16 +829,30 @@ impl<'a> ExprPlanner<'a> {
     ) -> Result<PlannedOp> {
         match combine_expr.get_values_expression() {
             ScalarExpression::Collection(CollectionScalarExpression::List(list_expr)) => {
-                let (df_args, args_scope, data_scope, _) =
-                    self.plan_function_args(list_expr.get_value_expressions().iter(), functions)?;
+                let children = list_expr
+                    .get_value_expressions()
+                    .iter()
+                    .map(|arg| {
+                        self.plan_scalar(arg, functions)
+                            .map(|planed_op| planed_op.expr)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
 
-                Ok(PlannedOp {
-                    expr: self.build_eval_or_join(
-                        Expr::ScalarFunction(ScalarFunction::new_udf(concat(), df_args)),
-                        args_scope,
-                        data_scope,
+                let arg_col_exprs: Vec<Expr> = (0..children.len())
+                    .map(|i| col(arg_column_name(i)))
+                    .collect();
+                let expr = ScopedExpr::JoinAndEval {
+                    children,
+                    eval: LeafEval::new_df_expr(
+                        Expr::ScalarFunction(ScalarFunction::new_udf(concat(), arg_col_exprs)),
                         true,
                     )?,
+                    join_kind: JoinKind::Inner,
+                    missing_data: MissingDataBehaviour::PropagateMissing,
+                    short_circuit: None,
+                };
+                Ok(PlannedOp {
+                    expr,
                     expr_type: ExprLogicalType::String,
                     requires_dict_downcast: true,
                 })
@@ -1033,20 +873,30 @@ impl<'a> ExprPlanner<'a> {
     ) -> Result<PlannedOp> {
         match join_expr.get_values_expression() {
             ScalarExpression::Collection(CollectionScalarExpression::List(list_expr)) => {
-                let (df_args, args_scope, data_scope, _) = self.plan_function_args(
-                    [join_expr.get_separator_expression()]
-                        .into_iter()
-                        .chain(list_expr.get_value_expressions().iter()),
-                    functions,
-                )?;
+                let children = [join_expr.get_separator_expression()]
+                    .into_iter()
+                    .chain(list_expr.get_value_expressions().iter())
+                    .map(|arg| {
+                        self.plan_scalar(arg, functions)
+                            .map(|planed_op| planed_op.expr)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
 
-                Ok(PlannedOp {
-                    expr: self.build_eval_or_join(
-                        Expr::ScalarFunction(ScalarFunction::new_udf(concat_ws(), df_args)),
-                        args_scope,
-                        data_scope,
+                let arg_col_exprs: Vec<Expr> = (0..children.len())
+                    .map(|i| col(arg_column_name(i)))
+                    .collect();
+                let expr = ScopedExpr::JoinAndEval {
+                    children,
+                    eval: LeafEval::new_df_expr(
+                        Expr::ScalarFunction(ScalarFunction::new_udf(concat_ws(), arg_col_exprs)),
                         true,
                     )?,
+                    join_kind: JoinKind::Inner,
+                    missing_data: MissingDataBehaviour::PropagateMissing,
+                    short_circuit: None,
+                };
+                Ok(PlannedOp {
+                    expr,
                     expr_type: ExprLogicalType::String,
                     requires_dict_downcast: true,
                 })
@@ -1065,23 +915,33 @@ impl<'a> ExprPlanner<'a> {
         replace_expr: &ReplaceTextScalarExpression,
         functions: &[PipelineFunction],
     ) -> Result<PlannedOp> {
-        let (df_args, args_scope, data_scope, _) = self.plan_function_args(
-            [
-                replace_expr.get_haystack_expression(),
-                replace_expr.get_needle_expression(),
-                replace_expr.get_replacement_expression(),
-            ]
-            .into_iter(),
-            functions,
-        )?;
+        let children = [
+            replace_expr.get_haystack_expression(),
+            replace_expr.get_needle_expression(),
+            replace_expr.get_replacement_expression(),
+        ]
+        .iter()
+        .map(|arg| {
+            self.plan_scalar(arg, functions)
+                .map(|planed_op| planed_op.expr)
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-        Ok(PlannedOp {
-            expr: self.build_eval_or_join(
-                Expr::ScalarFunction(ScalarFunction::new_udf(replace(), df_args)),
-                args_scope,
-                data_scope,
-                true,
+        let arg_col_exprs: Vec<Expr> = (0..children.len())
+            .map(|i| col(arg_column_name(i)))
+            .collect();
+        let expr = ScopedExpr::JoinAndEval {
+            children,
+            eval: LeafEval::new_df_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(replace(), arg_col_exprs)),
+                false,
             )?,
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+        };
+        Ok(PlannedOp {
+            expr,
             expr_type: ExprLogicalType::String,
             requires_dict_downcast: true,
         })
@@ -1104,35 +964,43 @@ impl<'a> ExprPlanner<'a> {
             other => Cow::Borrowed(other),
         };
 
-        let (mut df_args, args_scope, data_scope, dict_downcast) = self.plan_function_args(
-            [
-                capture_expr.get_haystack(),
-                &capture_scalar_expr,
-                capture_expr.get_capture_group(),
-            ]
-            .into_iter(),
-            functions,
-        )?;
+        let children = [
+            capture_expr.get_haystack(),
+            &capture_scalar_expr,
+            capture_expr.get_capture_group(),
+        ]
+        .iter()
+        .map(|arg| {
+            self.plan_scalar(arg, functions)
+                .map(|planed_op| planed_op.expr)
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-        Ok(PlannedOp {
-            expr: self.build_eval_or_join(
+        let expr = ScopedExpr::JoinAndEval {
+            children,
+            eval: LeafEval::new_df_expr(
                 Expr::ScalarFunction(ScalarFunction::new_udf(
                     regexp_substr(),
                     vec![
-                        df_args.remove(0), // source
-                        df_args.remove(0), // pattern
-                        lit(1),            // start
-                        lit(1),            // occurrence
-                        Expr::default(),   // flags = literal Null
-                        df_args.remove(0), // group
+                        col(arg_column_name(0)), // source
+                        col(arg_column_name(1)), // pattern
+                        lit(1),                  // start
+                        lit(1),                  // occurrence
+                        Expr::default(),         // flags = literal Null
+                        col(arg_column_name(2)), // group
                     ],
                 )),
-                args_scope,
-                data_scope,
-                dict_downcast,
+                false,
             )?,
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+        };
+
+        Ok(PlannedOp {
+            expr,
             expr_type: ExprLogicalType::String,
-            requires_dict_downcast: dict_downcast,
+            requires_dict_downcast: false,
         })
     }
 
@@ -1174,118 +1042,29 @@ impl<'a> ExprPlanner<'a> {
             }
         }
 
-        let mut left = self.plan_scalar(left_expr, functions)?;
-        let mut right = self.plan_scalar(right_expr, functions)?;
-        let either_side_literal = is_literal_eval(&left) || is_literal_eval(&right);
+        let left = self.plan_scalar(left_expr, functions)?.expr;
+        let right = self.plan_scalar(right_expr, functions)?.expr;
 
-        // handle case-insensitive equality
-        let is_case_insensitive_equals = !case_sensitive && operator == Operator::Eq;
+        let join_kind = match operator {
+            Operator::Eq | Operator::GtEq | Operator::LtEq => JoinKind::Outer,
+            _ => JoinKind::Inner,
+        };
 
-        // Try fused attribute comparison optimization: when one side is an attribute
-        // access and the other is a typed literal, skip the expensive key-filter +
-        // value-projection materialization step.
-        if !self.record_type.is_attribute()
-            && let Some(fused) = self.try_plan_fused_attr_comparison(
-                &mut left,
-                operator,
-                &mut right,
-                case_sensitive,
-            )?
-        {
-            return Ok(fused);
-        }
-
-        // handle body field comparisons -- body is an AnyValue struct, so we need to
-        // resolve the sub-field based on the other side's type
-        resolve_body_field_in_planned_ops(&mut left, &mut right);
-
-        // apply type coercion (ignore result type -- comparisons always produce bool)
-        if let (Some(le), Some(re), Some(lt), Some(rt)) =
-            extract_coercion_parts(&mut left, &mut right)
-        {
-            // TODO using coerce_arithmetic here is a trick to get numeric types to be cast to
-            // compatible types for comparison. Eventually we should refactor the signature of
-            // the type coercion helpers to make the intention more clear.
-            let _ = coerce_arithmetic(le, lt, re, rt);
-        }
-
-        let requires_dict_downcast = left.requires_dict_downcast || right.requires_dict_downcast;
-
-        if self.record_type.is_attribute() {
-            resolve_attr_value_column_in_planned_ops(&mut left, &mut right);
-        }
-        let mut expr = self.build_binary_expr(left, operator, right, requires_dict_downcast)?;
-        if !either_side_literal || is_case_insensitive_equals {
-            // When both sides of the comparison are not literals, we want to use a special
-            // comparison evaluation which handles:
-            // - when each side resolves to a different type (the normal DF binary expr evaluation
-            //   produces an error for this case)
-            // - when both sides are null we want to treat this as equal whereas datafusion will
-            //   produce a `null` which may get coerced into false by ScopedExpr.
-            //
-            // This special function also handles the case-insensitive string equality check, which
-            // is why it is also used for that purpose regardless of whether either side is a
-            // literal.
-            expr = self.compare_using_udf(operator, expr, case_sensitive);
-        }
-
-        Ok(expr)
-    }
-
-    /// Switches from using datafusion's BinaryExpr for comparison to a custom scalar UDF wrapping
-    /// [`compare`](crate::pipeline::filter::compare::compare)
-    fn compare_using_udf(
-        &self,
-        op: Operator,
-        expr: ScopedExpr,
-        case_sensitive: bool,
-    ) -> ScopedExpr {
-        fn transform_leaf(eval: LeafEval, case_sensitive: bool) -> LeafEval {
-            match eval {
-                LeafEval::DatafusionExpr {
-                    logical_expr: Expr::BinaryExpr(binary_expr),
-                    physical_expr,
-                    projection,
-                    projection_opts,
-                    eval_anyval_as_struct,
-                    attr_key_case_sensitive,
-                    missing_data_passes,
-                } => LeafEval::DatafusionExpr {
-                    logical_expr: CompareFunc::new_expr(
-                        *binary_expr.left,
-                        binary_expr.op,
-                        *binary_expr.right,
-                        case_sensitive,
-                    ),
-                    physical_expr,
-                    projection,
-                    projection_opts: ProjectionOptions {
-                        // the comparison function here handles all null columns
-                        default_null_columns: true,
-                        ..projection_opts
-                    },
-                    eval_anyval_as_struct,
-                    attr_key_case_sensitive,
-                    missing_data_passes,
-                },
-                other => other,
-            }
-        }
-
-        match expr {
-            ScopedExpr::Eval { scope, eval } => ScopedExpr::Eval {
-                scope,
-                eval: transform_leaf(eval, case_sensitive),
-            },
-            ScopedExpr::JoinAndEval { children, eval, .. } => ScopedExpr::JoinAndEval {
-                children,
-                default_null_children: true,
-                align_children_to_record: op == Operator::Eq,
-                short_circuit: None,
-                eval: transform_leaf(eval, case_sensitive),
-            },
-            other => other,
-        }
+        return Ok(ScopedExpr::JoinAndEval {
+            children: vec![left, right],
+            eval: LeafEval::new_df_expr(
+                CompareFunc::new_expr(
+                    col(arg_column_name(0)),
+                    operator,
+                    col(arg_column_name(1)),
+                    case_sensitive,
+                ),
+                false,
+            )?,
+            join_kind,
+            missing_data: MissingDataBehaviour::Project(ScalarValue::Null),
+            short_circuit: None,
+        });
     }
 
     /// Plan a null comparison: `<value_expr> == null`.
@@ -1371,130 +1150,16 @@ impl<'a> ExprPlanner<'a> {
         // the OTAP engine to a columnar value, then evaluate DataFusion on single column batch.
         let value = self.plan_scalar(value_expr, functions)?;
         if !value.expr.is_df_eval_expr() {
-            return match value
-                .expr
-                .effective_value_scope(&self.record_type)?
-                .as_ref()
-            {
-                DataScope::Attribute(attrs_id, key, path) => {
-                    Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
-                        scope: DataScope::Attribute(*attrs_id, key.clone(), path.clone()),
-                        eval: LeafEval::new_df_expr_with_key_case(
-                            lit(true),
-                            false,
-                            self.attr_key_case_sensitive,
-                        )?,
-                    }))))
-                }
-                _ => Ok(Some(ScopedExpr::JoinAndEval {
-                    children: vec![value.expr],
-                    default_null_children: true,
-                    align_children_to_record: true,
-                    short_circuit: None,
-                    eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
-                })),
-            };
+            return Ok(Some(ScopedExpr::JoinAndEval {
+                children: vec![value.expr],
+                join_kind: JoinKind::Outer,
+                short_circuit: None,
+                missing_data: MissingDataBehaviour::Project(ScalarValue::Null),
+                eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
+            }));
         }
 
         Ok(None)
-    }
-
-    /// Try to produce a fused attribute comparison expression that avoids the  key-filter +
-    /// value-projection materialization step.
-    ///
-    /// When one side of a comparison is a **simple** attribute access (`attributes["key"]`)
-    /// and the other is a typed literal (string, int, double, bool), we can evaluate the
-    /// comparison directly on the raw attributes RecordBatch with a single expression:
-    /// `col("key").eq(lit("key")).and(col("<typed_col>").<op>(lit(<value>)))`. This avoids
-    /// materializing an intermediate record batch containing only rows with a key match.
-    ///
-    /// Returns `None` when the pattern doesn't match (falls back to the normal path).
-    fn try_plan_fused_attr_comparison(
-        &self,
-        left: &mut PlannedOp,
-        mut operator: Operator,
-        right: &mut PlannedOp,
-        case_sensitive: bool,
-    ) -> Result<Option<ScopedExpr>> {
-        // Identify which side is the attribute access and which is the literal.
-        let (attrs_op, literal_op, attrs_on_left) =
-            match (left.expr.eval_scope(), right.expr.eval_scope()) {
-                (Some(DataScope::Attribute(_, _, path)), Some(DataScope::StaticScalar))
-                    if path.is_empty() =>
-                {
-                    (left, right, true)
-                }
-                (Some(DataScope::StaticScalar), Some(DataScope::Attribute(_, _, path)))
-                    if path.is_empty() =>
-                {
-                    (right, left, false)
-                }
-                _ => return Ok(None),
-            };
-
-        // Only apply when the attribute side is a simple `col("value")` reference --
-        // not when the attribute value is used in arithmetic, function calls, etc.
-        if !is_simple_attr_value_column(attrs_op) {
-            return Ok(None);
-        }
-
-        if operator == Operator::Eq && !case_sensitive {
-            escape_like_literals(literal_op);
-            operator = Operator::ILikeMatch;
-        }
-
-        // Extract the attribute key and attrs_id
-        let (attrs_id, key) = match attrs_op.expr.eval_scope() {
-            Some(DataScope::Attribute(id, key, path)) if path.is_empty() => (*id, key.clone()),
-            _ => return Ok(None),
-        };
-
-        // Determine the typed attribute column for the literal's type
-        let typed_col = match attr_value_column_for_expr_type(&literal_op.expr_type) {
-            Some(col_name) => col_name,
-            None => return Ok(None), // type not optimizable, fall back
-        };
-
-        // Extract the literal expression
-        let literal_expr = match literal_op.expr.as_df_eval_expr_ref() {
-            Some(expr) => expr.clone(),
-            None => return Ok(None),
-        };
-
-        // Build the key filter expression.
-        // For case-insensitive key matching, use ilike with escaped LIKE special chars.
-        let key_filter = if self.attr_key_case_sensitive {
-            col(consts::ATTRIBUTE_KEY).eq(lit(&key))
-        } else {
-            let escaped_key = if contains_like_pattern(&key) {
-                escape_like_pattern(&key)
-            } else {
-                key.clone()
-            };
-            col(consts::ATTRIBUTE_KEY).ilike(lit(escaped_key))
-        };
-
-        // Build the value comparison expression.
-        // If the attribute is on the right (literal on left), flip the operator.
-        let effective_operator = if attrs_on_left {
-            operator
-        } else {
-            flip_comparison_operator(operator)
-        };
-
-        let value_cmp = Expr::BinaryExpr(BinaryExpr::new(
-            Box::new(col(typed_col)),
-            effective_operator,
-            Box::new(literal_expr),
-        ));
-
-        // Fuse: key_filter AND value_comparison
-        let fused_expr = key_filter.and(value_cmp);
-
-        Ok(Some(ScopedExpr::Eval {
-            scope: DataScope::AttributesAll(attrs_id),
-            eval: LeafEval::new_df_expr(fused_expr, false)?,
-        }))
     }
 
     fn plan_contains(
@@ -1513,13 +1178,12 @@ impl<'a> ExprPlanner<'a> {
         }
 
         // for body column, resolve to body.str for text contains
-        let mut has_body_field = is_body_planned_op(&haystack);
+        let has_body_field = is_body_planned_op(&haystack);
         if has_body_field {
             rewrite_body_expr(&mut haystack, consts::ATTRIBUTE_STR);
         }
         if is_body_planned_op(&needle) {
             rewrite_body_expr(&mut needle, consts::ATTRIBUTE_STR);
-            has_body_field = true;
         }
 
         // for attribute-level mode, resolve col("value") to col("str") since
@@ -1532,58 +1196,16 @@ impl<'a> ExprPlanner<'a> {
                 rewrite_attr_value_column(&mut needle, consts::ATTRIBUTE_STR);
             }
         }
-
-        let possible_scope = try_combine_scopes(&haystack, &needle);
-        if let Some(scope) = possible_scope
-            && haystack.expr.is_df_eval_expr()
-            && needle.expr.is_df_eval_expr()
-        {
-            // note: currently the InvalidPipelineError shouldn't happen, as the check to combine
-            // scopes checks if the expr is a DF Eval, which is the same condition that determines
-            // whether into_df_eval_expr will return Some. The error here is just being cautious
-            let haystack_expr =
-                haystack
-                    .expr
-                    .into_df_eval_expr()
-                    .ok_or_else(|| Error::InvalidPipelineError {
-                        cause: "invalid input to contains".into(),
-                        query_location: None,
-                    })?;
-            let needle_expr =
-                needle
-                    .expr
-                    .into_df_eval_expr()
-                    .ok_or_else(|| Error::InvalidPipelineError {
-                        cause: "invalid input to contains".into(),
-                        query_location: None,
-                    })?;
-
-            let dict_downcast = haystack.requires_dict_downcast || needle.requires_dict_downcast;
-            let eval = if has_body_field {
-                LeafEval::new_df_expr_anyval_as_struct(
-                    contains(haystack_expr, needle_expr),
-                    dict_downcast,
-                )?
-            } else {
-                LeafEval::new_df_expr_with_key_case(
-                    contains(haystack_expr, needle_expr),
-                    dict_downcast,
-                    self.attr_key_case_sensitive,
-                )?
-            };
-            Ok(ScopedExpr::Eval { scope, eval })
-        } else {
-            Ok(ScopedExpr::JoinAndEval {
-                children: vec![haystack.expr, needle.expr],
-                default_null_children: false,
-                align_children_to_record: false,
-                short_circuit: None,
-                eval: LeafEval::new_df_expr(
-                    contains(col(arg_column_name(0)), col(arg_column_name(1))),
-                    true,
-                )?,
-            })
-        }
+        Ok(ScopedExpr::JoinAndEval {
+            children: vec![haystack.expr, needle.expr],
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+            eval: LeafEval::new_df_expr(
+                contains(col(arg_column_name(0)), col(arg_column_name(1))),
+                true,
+            )?,
+        })
     }
 
     /// Try to produce a fused attribute `contains` expression.
@@ -1664,8 +1286,8 @@ impl<'a> ExprPlanner<'a> {
         if !haystack.expr.is_df_eval_expr() {
             return Ok(ScopedExpr::JoinAndEval {
                 children: vec![haystack.expr],
-                default_null_children: false,
-                align_children_to_record: false,
+                join_kind: JoinKind::Inner,
+                missing_data: MissingDataBehaviour::PropagateMissing,
                 short_circuit: None,
                 eval: LeafEval::new_df_expr(
                     regex_match_expr(pattern, col(arg_column_name(0))),
@@ -2021,9 +1643,9 @@ impl<'a> ExprPlanner<'a> {
                 cast_leaf_eval(&mut eval, arrow_type)?;
                 source.expr = ScopedExpr::JoinAndEval {
                     children: vec![source.expr],
+                    missing_data: MissingDataBehaviour::PropagateMissing,
                     eval,
-                    default_null_children: false,
-                    align_children_to_record: false,
+                    join_kind: JoinKind::Inner,
                     short_circuit: None,
                 };
             }
@@ -2034,103 +1656,6 @@ impl<'a> ExprPlanner<'a> {
 
         Ok(source)
     }
-
-    /// Build a binary operation as either a single `Eval` (same-scope) or `JoinAndEval`
-    /// (cross-scope).
-    fn build_binary_expr(
-        &self,
-        left: PlannedOp,
-        operator: Operator,
-        right: PlannedOp,
-        dict_downcast: bool,
-    ) -> Result<ScopedExpr> {
-        let possible_scope = try_combine_scopes(&left, &right);
-
-        match (possible_scope, left.expr, right.expr) {
-            // If same scope and both sides are datafusion exprs, combine into a single df expr
-            (
-                Some(scope),
-                ScopedExpr::Eval {
-                    eval:
-                        LeafEval::DatafusionExpr {
-                            logical_expr: left_df_expr,
-                            ..
-                        },
-                    ..
-                },
-                ScopedExpr::Eval {
-                    eval:
-                        LeafEval::DatafusionExpr {
-                            logical_expr: right_df_expr,
-                            ..
-                        },
-                    ..
-                },
-            ) => Ok(ScopedExpr::Eval {
-                scope,
-                eval: LeafEval::new_df_expr_with_key_case(
-                    Expr::BinaryExpr(BinaryExpr::new(
-                        Box::new(left_df_expr),
-                        operator,
-                        Box::new(right_df_expr),
-                    )),
-                    dict_downcast,
-                    self.attr_key_case_sensitive,
-                )?,
-            }),
-
-            // otherwise evaluate both sides as OTAP query-engine exprs and join the results
-            (_, left_expr, right_expr) => Ok(ScopedExpr::JoinAndEval {
-                children: vec![left_expr, right_expr],
-                default_null_children: false,
-                align_children_to_record: false,
-                short_circuit: None,
-                eval: LeafEval::new_df_expr(
-                    Expr::BinaryExpr(BinaryExpr::new(
-                        Box::new(col(arg_column_name(0))),
-                        operator,
-                        Box::new(col(arg_column_name(1))),
-                    )),
-                    dict_downcast,
-                )?,
-            }),
-        }
-    }
-
-    /// Build either an `Eval` or `JoinAndEval` node depending on the function arg scope.
-    fn build_eval_or_join(
-        &self,
-        expr: Expr,
-        scope: FunctionArgScope,
-        _eval_scope: Option<DataScope>,
-        dict_downcast: bool,
-    ) -> Result<ScopedExpr> {
-        match scope {
-            FunctionArgScope::Combined(scope) => Ok(ScopedExpr::Eval {
-                scope,
-                eval: LeafEval::new_df_expr_with_key_case(
-                    expr,
-                    dict_downcast,
-                    self.attr_key_case_sensitive,
-                )?,
-            }),
-            FunctionArgScope::Join(children) => Ok(ScopedExpr::JoinAndEval {
-                children,
-                default_null_children: false,
-                align_children_to_record: false,
-                short_circuit: None,
-                eval: LeafEval::new_df_expr(expr, dict_downcast)?,
-            }),
-        }
-    }
-}
-
-/// Result of checking if function arguments share a scope.
-enum FunctionArgScope {
-    /// All args share a combinable scope.
-    Combined(DataScope),
-    /// Args require a joining data with different scopes.
-    Join(Vec<ScopedExpr>),
 }
 
 impl ScopedExpr {
@@ -2139,91 +1664,6 @@ impl ScopedExpr {
         match self {
             Self::Eval { scope, .. } => Some(scope),
             _ => None,
-        }
-    }
-
-    /// returns the scope of the data that would be produced if this Expr was evaluated to
-    /// produce a scoped value
-    ///
-    /// # Arguments
-    /// - `record_type` - the root record type for which the expression would be evaluated.
-    pub(crate) fn effective_value_scope(
-        &self,
-        record_type: &RecordType,
-    ) -> Result<Cow<'_, DataScope>> {
-        match self {
-            Self::Eval { scope, .. } => Ok(Cow::Borrowed(scope)),
-            Self::JoinAndEval {
-                children,
-                align_children_to_record,
-                ..
-            } => {
-                if children.is_empty() {
-                    return Err(Error::InvalidPipelineError {
-                        cause:
-                            "Error computing expr scope. invalid join eval passed with no children"
-                                .into(),
-                        query_location: None,
-                    });
-                }
-
-                if *align_children_to_record {
-                    let record_scope = match record_type {
-                        RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
-                        _ => RecordScope::Signal,
-                    };
-                    return Ok(Cow::Owned(DataScope::Record(record_scope)));
-                }
-
-                let mut curr_scope = children[0].effective_value_scope(record_type)?;
-
-                // compute the data scope of what will be produced when the children are join:
-                for child in children.iter().skip(1) {
-                    let next_scope = child.effective_value_scope(record_type)?;
-                    curr_scope = match (curr_scope.as_ref(), next_scope.as_ref()) {
-                        (_, DataScope::StaticScalar | DataScope::AttributesAll(_)) => curr_scope,
-                        (DataScope::StaticScalar | DataScope::AttributesAll(_), _) => next_scope,
-                        (
-                            DataScope::Attribute(left_attrs_id, _, _),
-                            DataScope::Attribute(right_attrs_id, _, _),
-                        ) => {
-                            if left_attrs_id == right_attrs_id {
-                                curr_scope
-                            } else if is_one_to_many(left_attrs_id, right_attrs_id) {
-                                next_scope
-                            } else {
-                                curr_scope
-                            }
-                        }
-                        (
-                            DataScope::Record(_) | DataScope::RootParent(_),
-                            DataScope::Attribute(_, _, _),
-                        ) => curr_scope,
-                        (
-                            DataScope::Attribute(attr_id, _, _),
-                            DataScope::Record(_) | DataScope::RootParent(_),
-                        ) => match attr_id {
-                            AttributesIdentifier::Record(_) => curr_scope,
-                            AttributesIdentifier::NonRecord(_) => next_scope,
-                        },
-
-                        // rest always have record alignment
-                        (DataScope::Record(_), DataScope::Record(_)) => curr_scope,
-                        (DataScope::RootParent(_), DataScope::Record(_)) => curr_scope,
-                        (DataScope::Record(_), DataScope::RootParent(_)) => curr_scope,
-                        (DataScope::RootParent(_), DataScope::RootParent(_)) => curr_scope,
-                    }
-                }
-
-                Ok(curr_scope)
-            }
-            Self::BitmapAnd(_, _) | Self::BitmapOr(_, _) | Self::BitmapNot(_) => {
-                let record_scope = match record_type {
-                    RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
-                    _ => RecordScope::Signal,
-                };
-                Ok(Cow::Owned(DataScope::Record(record_scope)))
-            }
         }
     }
 
@@ -2273,36 +1713,6 @@ fn regex_match_expr(pattern: &Regex, haystack: Expr) -> Expr {
     ))
 }
 
-fn is_literal_eval(plan: &PlannedOp) -> bool {
-    matches!(
-        plan.expr,
-        ScopedExpr::Eval {
-            eval: LeafEval::DatafusionExpr {
-                logical_expr: Expr::Literal(_, _),
-                ..
-            },
-            ..
-        }
-    )
-}
-
-/// Try to combine the scopes of two `PlannedOp`s. Returns `Some(scope)` if they're
-/// combinable (same scope or one is scalar), `None` if they require a join.
-fn try_combine_scopes(left: &PlannedOp, right: &PlannedOp) -> Option<DataScope> {
-    let left_scope = left.expr.eval_scope()?;
-    let right_scope = right.expr.eval_scope()?;
-
-    if left_scope.can_combine(right_scope) {
-        Some(if !left_scope.is_scalar() {
-            left_scope.clone()
-        } else {
-            right_scope.clone()
-        })
-    } else {
-        None
-    }
-}
-
 /// Extract mutable references to the DataFusion expr and type from two `PlannedOp`s
 /// for type coercion. Returns `None` for fields that aren't accessible (non-Eval nodes).
 fn extract_coercion_parts<'a>(
@@ -2331,27 +1741,6 @@ fn extract_coercion_parts<'a>(
     let left_type = Some(&mut left.expr_type);
     let right_type = Some(&mut right.expr_type);
     (left_expr, right_expr, left_type, right_type)
-}
-
-/// If the `PlannedOp` is a string literal `Eval`, escape LIKE special characters in it.
-fn escape_like_literals(planned: &mut PlannedOp) {
-    if let ScopedExpr::Eval {
-        eval:
-            LeafEval::DatafusionExpr {
-                logical_expr: Expr::Literal(ScalarValue::Utf8(Some(s)), _),
-                ..
-            },
-        ..
-    } = &mut planned.expr
-        && contains_like_pattern(s)
-    {
-        *s = escape_like_pattern(s);
-    }
-}
-
-/// Check whether a string contains LIKE-pattern special characters (`%`, `_`, `\`).
-fn contains_like_pattern(pattern: &str) -> bool {
-    memchr::memchr3(b'%', b'_', b'\\', pattern.as_bytes()).is_some()
 }
 
 /// Escape LIKE-pattern special characters in a string by prefixing them with `\`.
@@ -2417,26 +1806,6 @@ fn is_attr_value_column(planned: &PlannedOp) -> bool {
     )
 }
 
-/// When operating inside `apply attributes { ... }`, resolve the virtual `"value"` column
-/// to the concrete typed attribute column (`str`, `int`, `double`, `bool`) based on the
-/// type of the other operand. For example, `value > 10` becomes `int > 10`.
-///
-/// This replaces the `AttrValueColumnSelectionOptimizer` from the old filter planning path.
-fn resolve_attr_value_column_in_planned_ops(left: &mut PlannedOp, right: &mut PlannedOp) {
-    if is_attr_value_column(left)
-        && let Some(col_name) = get_literal_any_val_field(right)
-    {
-        rewrite_attr_value_column(left, col_name);
-        return;
-    }
-
-    if is_attr_value_column(right)
-        && let Some(col_name) = get_literal_any_val_field(left)
-    {
-        rewrite_attr_value_column(right, col_name);
-    }
-}
-
 /// Rewrite a `PlannedOp`'s expression from `col("value")` to `col(field_name)` (e.g.,
 /// `col("str")`, `col("int")`).
 fn rewrite_attr_value_column(planned: &mut PlannedOp, field_name: &str) {
@@ -2466,67 +1835,6 @@ fn rewrite_attr_value_column(planned: &mut PlannedOp, field_name: &str) {
             consts::ATTRIBUTE_BOOL => ExprLogicalType::Boolean,
             _ => ExprLogicalType::AnyValue,
         };
-    }
-}
-
-/// When one side of a comparison is the `body` column (AnyValue type) and the other is a
-/// typed literal, rewrite the body side's DataFusion expression from `col("body")` to
-/// `col("body").field("str")` (or the appropriate sub-field based on the literal type).
-fn resolve_body_field_in_planned_ops(left: &mut PlannedOp, right: &mut PlannedOp) {
-    // body == literal: rewrite body
-    if is_body_planned_op(left)
-        && let Some(field_name) = get_literal_any_val_field(right)
-    {
-        rewrite_body_expr(left, field_name);
-        return;
-    }
-
-    // literal == body: rewrite body
-    if is_body_planned_op(right)
-        && let Some(field_name) = get_literal_any_val_field(left)
-    {
-        rewrite_body_expr(right, field_name);
-    }
-}
-
-/// If the `PlannedOp` is a static literal, return the AnyValue sub-field name for its type.
-fn get_literal_any_val_field(planned: &PlannedOp) -> Option<&'static str> {
-    attr_value_column_for_expr_type(&planned.expr_type)
-}
-
-/// Map an `ExprLogicalType` to the corresponding attribute value column name.
-///
-/// Returns the column name in the OTAP attributes RecordBatch schema for this type:
-/// - String -> "str"
-/// - Int32/Int64/AnyInt -> "int"
-/// - Float64 -> "double"
-/// - Boolean -> "bool"
-fn attr_value_column_for_expr_type(expr_type: &ExprLogicalType) -> Option<&'static str> {
-    use otel_arrow_dfe_pdata::schema::consts as pdata_consts;
-
-    match expr_type {
-        ExprLogicalType::String => Some(pdata_consts::ATTRIBUTE_STR),
-        ExprLogicalType::AnyInt | ExprLogicalType::Int32 | ExprLogicalType::Int64 => {
-            Some(pdata_consts::ATTRIBUTE_INT)
-        }
-        ExprLogicalType::Float64 => Some(pdata_consts::ATTRIBUTE_DOUBLE),
-        ExprLogicalType::Boolean => Some(pdata_consts::ATTRIBUTE_BOOL),
-        _ => None,
-    }
-}
-
-/// Flip comparison operators for cases where the operand positions are swapped.
-///
-/// When we detect `"literal" > attributes["x"]` but want to express it as
-/// `attributes["x"] < "literal"`, we need to flip the operator.
-fn flip_comparison_operator(op: Operator) -> Operator {
-    match op {
-        Operator::Gt => Operator::Lt,
-        Operator::GtEq => Operator::LtEq,
-        Operator::Lt => Operator::Gt,
-        Operator::LtEq => Operator::GtEq,
-        // Eq, NotEq, etc. are symmetric
-        other => other,
     }
 }
 
@@ -2563,20 +1871,6 @@ fn rewrite_body_expr(planned: &mut PlannedOp, field_name: &str) {
             consts::ATTRIBUTE_BOOL => ExprLogicalType::Boolean,
             _ => ExprLogicalType::AnyValue,
         };
-    }
-}
-
-/// Returns the `downcast_dicts` option from the inner `LeafEval::DatafusionExpr` projection
-/// options, if this is an `Eval(DatafusionExpr)` node. Returns `false` otherwise.
-pub(crate) fn leaf_requires_dict_downcast(expr: &ScopedExpr) -> bool {
-    match expr {
-        ScopedExpr::Eval {
-            eval: LeafEval::DatafusionExpr {
-                projection_opts, ..
-            },
-            ..
-        } => projection_opts.downcast_dicts,
-        _ => false,
     }
 }
 

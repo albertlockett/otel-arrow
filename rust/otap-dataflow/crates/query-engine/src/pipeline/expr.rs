@@ -359,22 +359,10 @@ pub(crate) enum ScopedExpr {
         children: Vec<ScopedExpr>,
         eval: LeafEval,
 
-        /// Whether to produce a null placeholder when some child evaluates to `None`, likely due
-        /// to some optional column used by an expression not being present.
-        ///
-        /// Ordinarily, we propagate what equates to a null value by having this expression node
-        /// also evaluate to `None`. However, some expressions may have special null handling
-        /// semantics where they expect the null value to be passed.
-        default_null_children: bool,
+        /// TODO: commentary
+        join_kind: JoinKind,
 
-        /// Whether to force the children to be aligned to the root row order before joining the
-        /// results.
-        ///
-        /// When this is false, the expression evaluation will attempt to choose the most
-        /// appropriate join type to avoid reordering the child results if possible. Setting this
-        /// flag overrides the dynamic join choice and forces root alignment when combining the
-        /// child results.
-        align_children_to_record: bool,
+        missing_data: MissingDataBehaviour,
 
         /// Optional short-circuit strategy for logical binary expressions.
         ///
@@ -393,6 +381,23 @@ pub(crate) enum ScopedExpr {
 
     /// Negate a boolean-producing child via IdMask bitmap inversion (NOT).
     BitmapNot(Box<ScopedExpr>),
+}
+
+/// TODO: commentary
+#[derive(Debug)]
+enum JoinKind {
+    /// TODO commentary
+    Inner,
+
+    /// TODO commentary
+    Outer,
+}
+
+#[derive(Debug)]
+enum MissingDataBehaviour {
+    PropagateMissing,
+    Return(ScalarValue),
+    Project(ScalarValue),
 }
 
 /// A column of values together with scope metadata describing where those values came from
@@ -567,8 +572,8 @@ mod test {
     use crate::pipeline::expr::batch::SignalTypePredicate;
     use crate::pipeline::expr::eval::EvalContext;
     use crate::pipeline::expr::{
-        ChildRecordKind, DataScope, LeafEval, RecordScope, ScopedExpr, ScopedValue,
-        ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+        ChildRecordKind, DataScope, JoinKind, LeafEval, MissingDataBehaviour, RecordScope,
+        ScopedExpr, ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
     };
     use crate::pipeline::functions::test::always_panic;
     use crate::pipeline::id_mask::IdMask;
@@ -835,8 +840,8 @@ mod test {
 
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::PropagateMissing,
             short_circuit: None,
             eval: LeafEval::new_df_expr(
                 Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
@@ -1062,8 +1067,8 @@ mod test {
 
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::Return(ScalarValue::Boolean(Some(false))),
             short_circuit: Some(ShortCircuitStrategy::And),
             eval: LeafEval::new_df_expr(
                 col(arg_column_name(0)).and(col(arg_column_name(1))),
@@ -1105,8 +1110,8 @@ mod test {
 
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
+            join_kind: JoinKind::Outer,
+            missing_data: MissingDataBehaviour::Return(ScalarValue::Boolean(Some(true))),
             short_circuit: Some(ShortCircuitStrategy::Or),
             eval: LeafEval::new_df_expr(col(arg_column_name(0)).or(col(arg_column_name(1))), false)
                 .unwrap(),
@@ -1144,9 +1149,9 @@ mod test {
 
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
             short_circuit: Some(ShortCircuitStrategy::And),
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::Return(ScalarValue::Boolean(Some(true))),
             eval: LeafEval::new_df_expr(
                 col(arg_column_name(0)).and(col(arg_column_name(1))),
                 false,
@@ -1186,8 +1191,8 @@ mod test {
         let right_child = root_eval(col(consts::SEVERITY_TEXT).eq(lit("ERROR")));
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
+            join_kind: JoinKind::Outer,
+            missing_data: MissingDataBehaviour::Project(ScalarValue::Boolean(Some(false))),
             short_circuit: Some(ShortCircuitStrategy::Or),
             eval: LeafEval::new_df_expr(col(arg_column_name(0)).or(col(arg_column_name(1))), false)
                 .unwrap(),
