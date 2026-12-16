@@ -155,20 +155,29 @@ impl DataScope {
     /// - Same scopes can combine (e.g., Root + Root), because the row order is the same.
     /// - Root and RootParent can combine because both live in the root record batch.
     /// - Two `AttributesAll` scopes with the same identifier can combine.
+    /// Returns `true` if two scopes are combinable into a single expression without
+    /// performing a join.
+    ///
+    /// Used only by `plan_function_args` to decide `FunctionArgScope::Combined` vs
+    /// `FunctionArgScope::Join` for function call arguments.
     pub(crate) fn can_combine(&self, other: &Self) -> bool {
         if self.is_scalar() || other.is_scalar() {
             return true;
         }
 
         match (self, other) {
+            // Signal-level and root-parent expressions can be combined (they both
+            // operate on the root batch).
             (
                 Self::Record(RecordScope::Signal) | Self::RootParent(_),
                 Self::Record(RecordScope::Signal) | Self::RootParent(_),
             ) => true,
+            // Two child records can combine if they target the same child.
             (
-                Self::Record(RecordScope::Child(self_child)),
-                Self::Record(RecordScope::Child(other_child)),
-            ) => self_child == other_child,
+                Self::Record(RecordScope::Child(left_child)),
+                Self::Record(RecordScope::Child(right_child)),
+            ) => left_child == right_child,
+            // Everything else requires exact scope match.
             _ => self == other,
         }
     }
@@ -269,24 +278,6 @@ impl ShortCircuitStrategy {
         })))
     }
 
-    /// Returns the default value to substitute when a child is absent (its data source
-    /// does not exist in the batch), or `None` if no substitution applies.
-    ///
-    /// For OR/NotOr: absent data means "no match", so we substitute `false` (the OR
-    /// identity element: `false OR B` evaluates to `B`).
-    ///
-    /// For AND/NotAnd: returns `None`. Absent data in an AND already produces the
-    /// correct "no match" result via the `should_short_circuit` check (which treats
-    /// all-false/all-null as a short-circuit to false).
-    fn absent_child_default(&self) -> Option<ScopedValue> {
-        match self {
-            Self::Or | Self::NotOr => {
-                Some(ScopedValue::new_scalar(ScalarValue::Boolean(Some(false))))
-            }
-            Self::And | Self::NotAnd => None,
-        }
-    }
-
     fn invert(&self) -> Self {
         match self {
             Self::And => Self::NotAnd,
@@ -359,22 +350,8 @@ pub(crate) enum ScopedExpr {
         children: Vec<ScopedExpr>,
         eval: LeafEval,
 
-        /// Whether to produce a null placeholder when some child evaluates to `None`, likely due
-        /// to some optional column used by an expression not being present.
-        ///
-        /// Ordinarily, we propagate what equates to a null value by having this expression node
-        /// also evaluate to `None`. However, some expressions may have special null handling
-        /// semantics where they expect the null value to be passed.
-        default_null_children: bool,
-
-        /// Whether to force the children to be aligned to the root row order before joining the
-        /// results.
-        ///
-        /// When this is false, the expression evaluation will attempt to choose the most
-        /// appropriate join type to avoid reordering the child results if possible. Setting this
-        /// flag overrides the dynamic join choice and forces root alignment when combining the
-        /// child results.
-        align_children_to_record: bool,
+        /// Join semantics: inner (drop unmatched rows) vs outer (preserve with nulls).
+        kind: JoinKind,
 
         /// Optional short-circuit strategy for logical binary expressions.
         ///
@@ -393,6 +370,25 @@ pub(crate) enum ScopedExpr {
 
     /// Negate a boolean-producing child via IdMask bitmap inversion (NOT).
     BitmapNot(Box<ScopedExpr>),
+}
+
+/// Join semantics: whether unmatched rows are dropped (Inner) or preserved with nulls (Outer).
+///
+/// This replaces the old overlapping mechanism of `align_children_to_record` and
+/// `default_null_children` flags with a single, clear enum that encodes both concerns.
+///
+/// - **Inner** — absent children propagate `None` (row excluded). Used for arithmetic,
+///   function calls, and AND predicates where both sides must have data.
+/// - **Outer** — absent children get a null placeholder so the row is preserved. Used
+///   for comparisons, OR predicates, and coalesce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinKind {
+    /// Inner join semantics: if any child produces no data for a row, that row is excluded.
+    /// Used for arithmetic, function calls, and AND predicates where both sides must have data.
+    Inner,
+    /// Outer join semantics: if a child produces no data for a row, a null placeholder is used
+    /// so the row is preserved. Used for comparisons, OR predicates, and coalesce.
+    Outer,
 }
 
 /// A column of values together with scope metadata describing where those values came from
@@ -550,6 +546,7 @@ pub(crate) static SCALAR_RECORD_BATCH_INPUT: LazyLock<RecordBatch> =
 #[cfg(test)]
 mod test {
 
+    use super::JoinKind;
     use arrow::array::{Array, BooleanArray};
     use arrow::buffer::BooleanBuffer;
     use datafusion::common::cast::as_boolean_array;
@@ -835,8 +832,7 @@ mod test {
 
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
+            kind: JoinKind::Inner,
             short_circuit: None,
             eval: LeafEval::new_df_expr(
                 Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
@@ -1062,8 +1058,7 @@ mod test {
 
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
+            kind: JoinKind::Inner,
             short_circuit: Some(ShortCircuitStrategy::And),
             eval: LeafEval::new_df_expr(
                 col(arg_column_name(0)).and(col(arg_column_name(1))),
@@ -1105,8 +1100,7 @@ mod test {
 
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
+            kind: JoinKind::Inner,
             short_circuit: Some(ShortCircuitStrategy::Or),
             eval: LeafEval::new_df_expr(col(arg_column_name(0)).or(col(arg_column_name(1))), false)
                 .unwrap(),
@@ -1144,8 +1138,7 @@ mod test {
 
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
+            kind: JoinKind::Inner,
             short_circuit: Some(ShortCircuitStrategy::And),
             eval: LeafEval::new_df_expr(
                 col(arg_column_name(0)).and(col(arg_column_name(1))),
@@ -1186,8 +1179,7 @@ mod test {
         let right_child = root_eval(col(consts::SEVERITY_TEXT).eq(lit("ERROR")));
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
-            default_null_children: false,
-            align_children_to_record: false,
+            kind: JoinKind::Inner,
             short_circuit: Some(ShortCircuitStrategy::Or),
             eval: LeafEval::new_df_expr(col(arg_column_name(0)).or(col(arg_column_name(1))), false)
                 .unwrap(),
