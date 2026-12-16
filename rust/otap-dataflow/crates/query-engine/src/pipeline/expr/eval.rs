@@ -44,8 +44,9 @@ use crate::pipeline::expr::bitmap::combine_scope;
 use crate::pipeline::expr::join::{JoinInput, join, multi_join};
 use crate::pipeline::expr::types::MetricDataPointType;
 use crate::pipeline::expr::{
-    ChildRecordKind, DataScope, LeafEval, RecordScope, SCALAR_RECORD_BATCH_INPUT, ScopedExpr,
-    ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+    ChildRecordKind, DataScope, JoinKind, LeafEval, MissingDataBehavior, RecordScope,
+    SCALAR_RECORD_BATCH_INPUT, ScopedExpr, ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME,
+    arg_column_name,
 };
 use crate::pipeline::id_mask::IdMask;
 use crate::pipeline::planner::AttributesIdentifier;
@@ -141,14 +142,14 @@ impl ScopedExpr {
             Self::JoinAndEval {
                 children,
                 eval,
-                default_null_children,
-                align_children_to_record,
+                kind,
+                missing_data,
                 short_circuit,
             } => join_and_eval_value(
                 children.as_mut_slice(),
                 eval,
-                *default_null_children,
-                *align_children_to_record,
+                *kind,
+                *missing_data,
                 short_circuit.as_ref(),
                 otap_batch,
                 eval_ctx,
@@ -350,12 +351,19 @@ pub(super) fn eval_datafusion_expr_value(
 pub(super) fn join_and_eval_value(
     children: &mut [ScopedExpr],
     eval: &mut LeafEval,
-    default_null_children: bool,
-    align_children_to_record: bool,
+    kind: JoinKind,
+    missing_data: MissingDataBehavior,
     short_circuit: Option<&ShortCircuitStrategy>,
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> Result<Option<ScopedValue>> {
+    // Phase 1: derive the previous flag behavior from the two orthogonal enums so the
+    // control flow below is behavior-identical. `Outer` corresponds to the old
+    // `align_children_to_record`, and `ProjectNull` corresponds to the old
+    // `default_null_children` (the only variant that injected a null placeholder).
+    let align_children_to_record = kind == JoinKind::Outer;
+    let default_null_children = missing_data == MissingDataBehavior::ProjectNull;
+
     // evaluate all children
     let num_children = children.len();
     let mut child_results = Vec::with_capacity(num_children);

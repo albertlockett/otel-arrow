@@ -43,8 +43,8 @@ use crate::pipeline::expr::types::{
     nested_struct_field_type, root_field_type,
 };
 use crate::pipeline::expr::{
-    ChildRecordKind, DataScope, LeafEval, RecordScope, RootParentStruct, ScopedExpr,
-    ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+    ChildRecordKind, DataScope, JoinKind, LeafEval, MissingDataBehavior, RecordScope,
+    RootParentStruct, ScopedExpr, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
 use crate::pipeline::functions::compare::CompareFunc;
 use crate::pipeline::functions::expr_fn::contains;
@@ -461,8 +461,12 @@ impl<'a> ExprPlanner<'a> {
                             col(arg_column_name(0)).and(col(arg_column_name(1))),
                             false,
                         )?,
-                        align_children_to_record: align_children_to_root,
-                        default_null_children: false,
+                        kind: if align_children_to_root {
+                            JoinKind::Outer
+                        } else {
+                            JoinKind::Inner
+                        },
+                        missing_data: MissingDataBehavior::PropagateNone,
                         short_circuit: Some(ShortCircuitStrategy::And),
                     })
                 }
@@ -536,8 +540,12 @@ impl<'a> ExprPlanner<'a> {
                             col(arg_column_name(0)).or(col(arg_column_name(1))),
                             false,
                         )?,
-                        align_children_to_record: align_children_to_root,
-                        default_null_children: false,
+                        kind: if align_children_to_root {
+                            JoinKind::Outer
+                        } else {
+                            JoinKind::Inner
+                        },
+                        missing_data: MissingDataBehavior::PropagateNone,
                         short_circuit: Some(ShortCircuitStrategy::Or),
                     })
                 }
@@ -602,8 +610,8 @@ impl<'a> ExprPlanner<'a> {
                     ScopedExpr::JoinAndEval {
                         children,
                         eval,
-                        default_null_children,
-                        align_children_to_record,
+                        kind,
+                        missing_data,
                         short_circuit,
                     } if !is_attrs_all_scope => match eval {
                         LeafEval::DatafusionExpr {
@@ -616,8 +624,8 @@ impl<'a> ExprPlanner<'a> {
                             missing_data_passes,
                         } => ScopedExpr::JoinAndEval {
                             children,
-                            default_null_children,
-                            align_children_to_record,
+                            kind,
+                            missing_data,
                             short_circuit: short_circuit.map(|s| s.invert()),
                             eval: LeafEval::DatafusionExpr {
                                 logical_expr: not(logical_expr),
@@ -632,8 +640,8 @@ impl<'a> ExprPlanner<'a> {
                         _ => ScopedExpr::BitmapNot(Box::new(ScopedExpr::JoinAndEval {
                             children,
                             eval,
-                            default_null_children,
-                            align_children_to_record,
+                            kind,
+                            missing_data,
                             short_circuit,
                         })),
                     },
@@ -727,15 +735,15 @@ impl<'a> ExprPlanner<'a> {
 
         let mut expr = self.build_eval_or_join(case_expr, args_scope, data_scope, true)?;
         if let ScopedExpr::JoinAndEval {
-            align_children_to_record,
-            default_null_children,
+            kind,
+            missing_data,
             ..
         } = &mut expr
         {
-            *align_children_to_record = true;
+            *kind = JoinKind::Outer;
             // An argument absent from the whole batch (e.g. an attribute key no record has) is
             // null for every record, so a later argument can still provide the value.
-            *default_null_children = true;
+            *missing_data = MissingDataBehavior::ProjectNull;
         } else if let ScopedExpr::Eval {
             eval: LeafEval::DatafusionExpr {
                 projection_opts, ..
@@ -1279,8 +1287,12 @@ impl<'a> ExprPlanner<'a> {
             },
             ScopedExpr::JoinAndEval { children, eval, .. } => ScopedExpr::JoinAndEval {
                 children,
-                default_null_children: true,
-                align_children_to_record: op == Operator::Eq,
+                missing_data: MissingDataBehavior::ProjectNull,
+                kind: if op == Operator::Eq {
+                    JoinKind::Outer
+                } else {
+                    JoinKind::Inner
+                },
                 short_circuit: None,
                 eval: transform_leaf(eval, case_sensitive),
             },
@@ -1388,8 +1400,8 @@ impl<'a> ExprPlanner<'a> {
                 }
                 _ => Ok(Some(ScopedExpr::JoinAndEval {
                     children: vec![value.expr],
-                    default_null_children: true,
-                    align_children_to_record: true,
+                    missing_data: MissingDataBehavior::ProjectNull,
+                    kind: JoinKind::Outer,
                     short_circuit: None,
                     eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
                 })),
@@ -1575,8 +1587,8 @@ impl<'a> ExprPlanner<'a> {
         } else {
             Ok(ScopedExpr::JoinAndEval {
                 children: vec![haystack.expr, needle.expr],
-                default_null_children: false,
-                align_children_to_record: false,
+                kind: JoinKind::Inner,
+                missing_data: MissingDataBehavior::PropagateNone,
                 short_circuit: None,
                 eval: LeafEval::new_df_expr(
                     contains(col(arg_column_name(0)), col(arg_column_name(1))),
@@ -1664,8 +1676,8 @@ impl<'a> ExprPlanner<'a> {
         if !haystack.expr.is_df_eval_expr() {
             return Ok(ScopedExpr::JoinAndEval {
                 children: vec![haystack.expr],
-                default_null_children: false,
-                align_children_to_record: false,
+                kind: JoinKind::Inner,
+                missing_data: MissingDataBehavior::PropagateNone,
                 short_circuit: None,
                 eval: LeafEval::new_df_expr(
                     regex_match_expr(pattern, col(arg_column_name(0))),
@@ -2022,8 +2034,8 @@ impl<'a> ExprPlanner<'a> {
                 source.expr = ScopedExpr::JoinAndEval {
                     children: vec![source.expr],
                     eval,
-                    default_null_children: false,
-                    align_children_to_record: false,
+                    kind: JoinKind::Inner,
+                    missing_data: MissingDataBehavior::PropagateNone,
                     short_circuit: None,
                 };
             }
@@ -2082,8 +2094,8 @@ impl<'a> ExprPlanner<'a> {
             // otherwise evaluate both sides as OTAP query-engine exprs and join the results
             (_, left_expr, right_expr) => Ok(ScopedExpr::JoinAndEval {
                 children: vec![left_expr, right_expr],
-                default_null_children: false,
-                align_children_to_record: false,
+                kind: JoinKind::Inner,
+                missing_data: MissingDataBehavior::PropagateNone,
                 short_circuit: None,
                 eval: LeafEval::new_df_expr(
                     Expr::BinaryExpr(BinaryExpr::new(
@@ -2116,8 +2128,8 @@ impl<'a> ExprPlanner<'a> {
             }),
             FunctionArgScope::Join(children) => Ok(ScopedExpr::JoinAndEval {
                 children,
-                default_null_children: false,
-                align_children_to_record: false,
+                kind: JoinKind::Inner,
+                missing_data: MissingDataBehavior::PropagateNone,
                 short_circuit: None,
                 eval: LeafEval::new_df_expr(expr, dict_downcast)?,
             }),
@@ -2153,11 +2165,7 @@ impl ScopedExpr {
     ) -> Result<Cow<'_, DataScope>> {
         match self {
             Self::Eval { scope, .. } => Ok(Cow::Borrowed(scope)),
-            Self::JoinAndEval {
-                children,
-                align_children_to_record,
-                ..
-            } => {
+            Self::JoinAndEval { children, kind, .. } => {
                 if children.is_empty() {
                     return Err(Error::InvalidPipelineError {
                         cause:
@@ -2167,7 +2175,7 @@ impl ScopedExpr {
                     });
                 }
 
-                if *align_children_to_record {
+                if *kind == JoinKind::Outer {
                     let record_scope = match record_type {
                         RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
                         _ => RecordScope::Signal,

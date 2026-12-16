@@ -23,7 +23,7 @@ use crate::pipeline::expr::{DataScope, RecordScope};
 use crate::pipeline::id_mask::IdMask;
 
 use super::eval::{eval_datafusion_expr_value, invert_id_mask, join_and_eval_value};
-use super::{LeafEval, ScopedExpr, ScopedValue, ShortCircuitStrategy};
+use super::{JoinKind, LeafEval, MissingDataBehavior, ScopedExpr, ScopedValue, ShortCircuitStrategy};
 
 #[derive(Debug)]
 pub struct ScopedIdMask {
@@ -50,14 +50,14 @@ impl ScopedExpr {
             Self::JoinAndEval {
                 children,
                 eval,
-                default_null_children,
-                align_children_to_record,
+                kind,
+                missing_data,
                 short_circuit,
             } => execute_join_and_eval_as_id_mask(
                 children.as_mut_slice(),
                 eval,
-                *default_null_children,
-                *align_children_to_record,
+                *kind,
+                *missing_data,
                 short_circuit.as_ref(),
                 otap_batch,
                 eval_ctx,
@@ -185,8 +185,8 @@ fn execute_eval_as_id_mask(
 fn execute_join_and_eval_as_id_mask(
     children: &mut [ScopedExpr],
     eval: &mut LeafEval,
-    default_null_children: bool,
-    align_children_to_root: bool,
+    kind: JoinKind,
+    missing_data: MissingDataBehavior,
     short_circuit: Option<&ShortCircuitStrategy>,
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
@@ -197,8 +197,8 @@ fn execute_join_and_eval_as_id_mask(
     let value_result = join_and_eval_value(
         children,
         eval,
-        default_null_children,
-        align_children_to_root,
+        kind,
+        missing_data,
         short_circuit,
         otap_batch,
         eval_ctx,
