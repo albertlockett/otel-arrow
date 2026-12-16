@@ -363,15 +363,13 @@ pub(super) fn join_and_eval_value(
     for i in 0..num_children {
         let result: ScopedValue = match children[i].execute_as_value(otap_batch, eval_ctx)? {
             Some(result) => align_value_to_record_v2(result, otap_batch, eval_ctx),
-            None => {
-                match missing_data {
-                    MissingDataBehaviour::PropagateMissing => return Ok(None),
-                    MissingDataBehaviour::Return(sv) => {
-                        return Ok(Some(ScopedValue::new_scalar(sv.clone())));
-                    }
-                    MissingDataBehaviour::Project(sv) => ScopedValue::new_scalar(sv.clone()),
+            None => match missing_data {
+                MissingDataBehaviour::PropagateMissing => return Ok(None),
+                MissingDataBehaviour::Return(sv) => {
+                    return Ok(Some(ScopedValue::new_scalar(sv.clone())));
                 }
-            }
+                MissingDataBehaviour::Project(sv) => ScopedValue::new_scalar(sv.clone()),
+            },
         };
         // Check for short-circuit: skip remaining children and the join when the
         // outcome is already determined by this child's result.
@@ -391,6 +389,7 @@ pub(super) fn join_and_eval_value(
         .collect::<Result<Vec<_>>>()?;
 
     // perform the join
+    // TODO: actually finally fix this TODO as part of this work
     // TODO in the future we should consolidate join strategy so multi-join is the only option.
     let (joined_rb, result_scope) = if join_inputs.len() == 2 {
         join(&join_inputs[0], &join_inputs[1], otap_batch)?
@@ -1379,15 +1378,14 @@ fn align_value_to_record_v2(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> ScopedValue {
-    match eval_ctx.data_point_type {
-        Some(dp_type) => {
-            todo!()
-        }
-        None => {
-            let root_rb = otap_batch.root_record_batch().unwrap();
-            align_value_to_record(value, RecordScope::Signal, root_rb, otap_batch).unwrap()
-        }
-    }
+    let (record_rb, record_scope) = match eval_ctx.data_point_type {
+        Some(dp_type) => (
+            otap_batch.get(dp_type.payload_type()),
+            RecordScope::Child(ChildRecordKind::DataPoint),
+        ),
+        None => (otap_batch.root_record_batch(), RecordScope::Signal),
+    };
+    align_value_to_record(value, record_scope, record_rb.unwrap(), otap_batch).unwrap()
 }
 
 /// Converts the row order of the passed value to match the row order of the "record" (e.g, the
@@ -1404,7 +1402,7 @@ pub(crate) fn align_value_to_record(
     otap_batch: &OtapArrowRecords,
 ) -> Result<ScopedValue> {
     let left_input = JoinInput::new(
-        ColumnarValue::Scalar(ScalarValue::Null),
+        ColumnarValue::create_null_array(record_rb.num_rows()),
         Rc::new(DataScope::Record(record_scope)),
         record_rb,
     );
@@ -1412,6 +1410,7 @@ pub(crate) fn align_value_to_record(
     let right_input = scoped_value_to_join_input(value, otap_batch)?;
 
     let (result_rb, result_scope) = join(&left_input, &right_input, otap_batch)?;
+
     let result_col_name = arg_column_name(1);
     let col = result_rb
         .column_by_name(&result_col_name)
