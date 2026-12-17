@@ -1042,8 +1042,21 @@ impl<'a> ExprPlanner<'a> {
             }
         }
 
-        let left = self.plan_scalar(left_expr, functions)?.expr;
-        let right = self.plan_scalar(right_expr, functions)?.expr;
+        let mut left = self.plan_scalar(left_expr, functions)?;
+        let mut right = self.plan_scalar(right_expr, functions)?;
+
+        // TODO: eventually Comparefunc should just handle this so we don't need this
+        // hack to coerce numberic types for comparison ...
+        //
+        // apply type coercion (ignore result type -- comparisons always produce bool)
+        if let (Some(le), Some(re), Some(lt), Some(rt)) =
+            extract_coercion_parts(&mut left, &mut right)
+        {
+            // TODO using coerce_arithmetic here is a trick to get numeric types to be cast to
+            // compatible types for comparison. Eventually we should refactor the signature of
+            // the type coercion helpers to make the intention more clear.
+            let _ = coerce_arithmetic(le, lt, re, rt);
+        }
 
         let join_kind = match operator {
             Operator::Eq | Operator::GtEq | Operator::LtEq => JoinKind::Outer,
@@ -1051,7 +1064,7 @@ impl<'a> ExprPlanner<'a> {
         };
 
         return Ok(ScopedExpr::JoinAndEval {
-            children: vec![left, right],
+            children: vec![left.expr, right.expr],
             eval: LeafEval::new_df_expr(
                 CompareFunc::new_expr(
                     col(arg_column_name(0)),
