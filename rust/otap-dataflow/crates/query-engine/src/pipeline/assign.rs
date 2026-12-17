@@ -373,7 +373,7 @@ impl AssignPipelineStage {
                     ColumnarValue::Scalar(ScalarValue::Null),
                     Rc::new(dest_scope.clone()),
                     root_batch,
-                    eval_ctx.data_point_type().copied(),
+                    eval_ctx,
                 ),
                 &scoped_value_to_join_input(scoped_value, &otap_batch, eval_ctx)?,
                 &OtapArrowRecords::Logs(Logs::default()),
@@ -587,7 +587,7 @@ impl AssignPipelineStage {
                     ColumnarValue::Scalar(ScalarValue::Null),
                     Rc::clone(dest_scope),
                     root_batch,
-                    eval_ctx.data_point_type().copied(),
+                    eval_ctx,
                 ),
                 &scoped_value_to_join_input(scoped_value, &otap_batch, eval_ctx)?,
                 &OtapArrowRecords::Logs(Logs::default()),
@@ -710,7 +710,6 @@ impl AssignPipelineStage {
                     ColumnarValue::Scalar(ScalarValue::Null), // empty placeholder,
                     Rc::clone(&self.dest_scopes[i]),
                     Arc::new(parent_ids.clone()),
-                    eval_ctx.data_point_type().copied(),
                 );
 
                 let vals_take_indices = match eval_result.data_scope.as_ref() {
@@ -839,7 +838,6 @@ impl AssignPipelineStage {
                     ColumnarValue::Scalar(ScalarValue::Null),
                     Rc::clone(&self.dest_scopes[i]),
                     Arc::clone(&update_parent_ids),
-                    eval_ctx.data_point_type().copied(),
                 );
 
                 let vals_take_indices = match eval_result.data_scope.as_ref() {

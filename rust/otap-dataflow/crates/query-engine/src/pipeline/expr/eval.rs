@@ -153,6 +153,10 @@ impl<'a> EvalContext<'a> {
         }
     }
 
+    pub fn is_record_signal(&self) -> bool {
+        self.data_point_type.is_none() && self.attribute_identifier.is_none()
+    }
+
     /// return the data_point_type
     pub fn data_point_type(&self) -> Option<&MetricDataPointType> {
         self.data_point_type.as_ref()
@@ -780,7 +784,6 @@ pub(crate) fn scoped_value_to_join_input(
         parent_ids: sv.parent_ids,
         scope_ids: None,
         resource_ids: None,
-        data_point_type: None,
     };
 
     // for root-scoped results, extract scope_ids and resource_ids from the root batch
@@ -1456,7 +1459,7 @@ pub(crate) fn align_value_to_record(
         ColumnarValue::create_null_array(record_rb.num_rows()),
         left_scope,
         record_rb,
-        eval_ctx.data_point_type().copied(),
+        eval_ctx,
     );
 
     let right_input = scoped_value_to_join_input(value, otap_batch, eval_ctx)?;

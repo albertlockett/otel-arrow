@@ -157,9 +157,13 @@ impl<'a> ExprPlanner<'a> {
                                     source_scalar_expr.get_query_location().clone(),
                                 ),
                             })?;
+
+                        let is_child = !matches!(self.record_type, RecordType::Signal(_));
                         let data_scope = match column_name {
-                            consts::RESOURCE => DataScope::Parent(RootParentStruct::Resource),
-                            consts::SCOPE => DataScope::Parent(RootParentStruct::Scope),
+                            consts::RESOURCE if is_child => {
+                                DataScope::Parent(RootParentStruct::Resource)
+                            }
+                            consts::SCOPE if is_child => DataScope::Parent(RootParentStruct::Scope),
                             _ => DataScope::Record,
                         };
                         Ok(PlannedOp {
