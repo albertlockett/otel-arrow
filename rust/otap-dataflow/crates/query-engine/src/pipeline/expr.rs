@@ -62,6 +62,7 @@ pub(crate) mod eval;
 pub(crate) mod join;
 pub(crate) mod planner;
 pub(crate) mod types;
+pub(crate) mod visitor;
 
 pub(crate) const VALUE_COLUMN_NAME: &str = "value";
 
