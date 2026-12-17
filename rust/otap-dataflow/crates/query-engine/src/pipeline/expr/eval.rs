@@ -16,8 +16,8 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, NullArray, RecordBatch,
-    RecordBatchOptions, StringArray, StructArray, UInt8Array, UInt32Array,
+    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, RecordBatch, RecordBatchOptions,
+    StringArray, StructArray, UInt8Array, UInt32Array,
 };
 use arrow::compute::filter_record_batch;
 use arrow::compute::kernels::cmp::eq;
@@ -503,75 +503,6 @@ pub(super) fn join_and_eval_value(
     );
 
     Ok(Some(result))
-}
-
-/// When one child of a 2-child OR/NotOr `JoinAndEval` is absent (returns `None`), the
-/// join can be skipped entirely. The absent side is the OR identity (`false`), so the
-/// non-absent child's result alone determines the outcome.
-fn resolve_or_with_absent_child(
-    other: Option<ScopedValue>,
-    absent_default: ScopedValue,
-    align_children_to_root: bool,
-    strategy: &ShortCircuitStrategy,
-    otap_batch: &OtapArrowRecords,
-    eval_ctx: &EvalContext<'_>,
-) -> Result<Option<ScopedValue>> {
-    let mut sv = match other {
-        None => absent_default,
-        Some(mut sv) => {
-            if align_children_to_root
-                && matches!(sv.values, ColumnarValue::Array(_))
-                && let DataScope::Attribute(attrs_id, _, _) | DataScope::AttributesAll(attrs_id) =
-                    sv.scope
-            {
-                sv = align_attrs_to_record(sv, attrs_id, otap_batch, eval_ctx)?
-            }
-            sv
-        }
-    };
-
-    // For NotOr, invert the result.
-    if matches!(strategy, ShortCircuitStrategy::NotOr) {
-        sv = invert_boolean_scoped_value(sv)?;
-    }
-
-    Ok(Some(sv))
-}
-
-/// Invert a boolean `ScopedValue` (flip true/false, preserve scope and ids).
-fn invert_boolean_scoped_value(sv: ScopedValue) -> Result<ScopedValue> {
-    let inverted = match sv.values {
-        ColumnarValue::Scalar(ScalarValue::Boolean(Some(b))) => {
-            ColumnarValue::Scalar(ScalarValue::Boolean(Some(!b)))
-        }
-        ColumnarValue::Scalar(ScalarValue::Boolean(None) | ScalarValue::Null) => {
-            // null stays null (NOT null = null)
-            sv.values
-        }
-        ColumnarValue::Array(ref arr) => {
-            let bool_arr = arr.as_boolean_opt().ok_or_else(|| Error::ExecutionError {
-                cause: format!(
-                    "expected boolean array for NotOr inversion, got {:?}",
-                    arr.data_type()
-                ),
-            })?;
-            ColumnarValue::Array(Arc::new(arrow::compute::not(bool_arr)?))
-        }
-        _ => {
-            return Err(Error::ExecutionError {
-                cause: format!(
-                    "expected boolean value for NotOr inversion, got {:?}",
-                    sv.values.data_type()
-                ),
-            });
-        }
-    };
-    Ok(ScopedValue {
-        values: inverted,
-        scope: sv.scope,
-        ids: sv.ids,
-        parent_ids: sv.parent_ids,
-    })
 }
 
 fn coerce_nulls_for_predicate(
