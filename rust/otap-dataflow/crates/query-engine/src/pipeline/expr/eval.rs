@@ -433,6 +433,8 @@ pub(super) fn join_and_eval_value(
         .map(|sv| scoped_value_to_join_input(sv, otap_batch, eval_ctx))
         .collect::<Result<Vec<_>>>()?;
 
+    println!("join_inputs = {join_inputs:#?}");
+
     // perform the join
     // TODO: actually finally fix this TODO as part of this work
     // TODO in the future we should consolidate join strategy so multi-join is the only option.
@@ -707,11 +709,8 @@ pub(crate) fn scoped_value_to_join_input(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> Result<JoinInput> {
-    // When in attribute context, Record means the attribute batch, not the
-    // root signal batch.
-    let in_attr_context = eval_ctx.attribute_identifier.is_some();
-
-    let is_root = matches!(sv.scope, DataScope::Record | DataScope::Parent(_)) && !in_attr_context;
+    let is_root =
+        matches!(sv.scope, DataScope::Record | DataScope::Parent(_)) && eval_ctx.is_record_signal();
 
     let mut result = JoinInput {
         values: sv.values,
