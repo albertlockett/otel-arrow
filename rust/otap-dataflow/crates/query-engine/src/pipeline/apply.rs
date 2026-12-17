@@ -61,46 +61,17 @@ impl ApplyPipelineStage {
         task_context: Arc<TaskContext>,
         exec_state: &mut ExecutionState,
     ) -> Result<OtapArrowRecords> {
-        let attrs_payload_type = match attributes_id {
-            AttributesIdentifier::Record(RecordScope::Signal) => {
-                match otap_batch.root_payload_type() {
-                    ArrowPayloadType::Logs => ArrowPayloadType::LogAttrs,
-                    ArrowPayloadType::Spans => ArrowPayloadType::SpanAttrs,
-                    _ => ArrowPayloadType::MetricAttrs,
-                }
-            }
-            AttributesIdentifier::Record(RecordScope::Child(ChildRecordKind::DataPoint)) => {
-                return Err(Error::NotYetSupportedError {
-                    message:
-                        "Applying nested pipeline to metric data point attributes not yet supported"
-                            .into(),
-                });
-            }
-            AttributesIdentifier::NonRecord(payload_type) => payload_type,
-        };
-
-        let Some(mut curr_batch) = otap_batch.get(attrs_payload_type).cloned() else {
-            // nothing to do - just return the original batch
-            return Ok(otap_batch);
-        };
-
         for pipeline_stage in &mut self.pipeline_stages {
-            curr_batch = pipeline_stage
+            otap_batch = pipeline_stage
                 .execute_on_attributes(
-                    curr_batch,
+                    attributes_id,
+                    otap_batch,
                     session_context,
                     config_options,
                     Arc::clone(&task_context),
                     exec_state,
                 )
                 .await?;
-        }
-
-        // replace record batch with pipeline result
-        if curr_batch.num_rows() > 0 {
-            otap_batch.set(attrs_payload_type, curr_batch)?;
-        } else {
-            _ = otap_batch.remove(attrs_payload_type);
         }
 
         Ok(otap_batch)

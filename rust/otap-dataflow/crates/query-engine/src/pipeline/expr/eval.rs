@@ -27,7 +27,8 @@ use datafusion::logical_expr::{ColumnarValue, Expr};
 use datafusion::physical_expr::{PhysicalExprRef, create_physical_expr};
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
-use otel_arrow_dfe_pdata::OtapArrowRecords;
+use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 use otel_arrow_dfe_pdata::arrays::{
     ByteArrayAccessor, get_optional_array_from_struct_array_from_record_batch, get_required_array,
 };
@@ -64,6 +65,12 @@ pub(crate) struct EvalContext<'a> {
     /// should be used.
     data_point_type: Option<MetricDataPointType>,
 
+
+    /// TODO: document what this is for
+    /// basically if we're operating on attributes, then this is the thing where we read the source
+    /// data from
+    attribute_identifier: Option<AttributesIdentifier>,
+
     /// DataFusion Session context. Used for planning physical expression from logical exprs
     session_context: &'a SessionContext,
 
@@ -75,6 +82,7 @@ impl<'a> EvalContext<'a> {
     pub fn new(session_ctx: &'a SessionContext, exec_state: &'a ExecutionState) -> Self {
         Self {
             data_point_type: None,
+            attribute_identifier: None,
             session_context: session_ctx,
             exec_state,
         }
@@ -87,10 +95,25 @@ impl<'a> EvalContext<'a> {
     ) -> Self {
         Self {
             data_point_type: Some(data_point_type),
+            attribute_identifier: None,
             session_context: session_ctx,
             exec_state,
         }
     }
+
+    pub fn new_for_attributes(
+        attrs_id: AttributesIdentifier,
+        session_ctx: &'a SessionContext,
+        exec_state: &'a ExecutionState,
+    ) -> Self {
+        Self {
+            data_point_type: None,
+            attribute_identifier: Some(attrs_id),
+            session_context: session_ctx,
+            exec_state
+        }
+    }
+
 
     /// Returns the record batch whose rows are the records being evaluated, with its data
     /// scope: the data points batch when evaluating metric data points, otherwise the root
@@ -99,6 +122,30 @@ impl<'a> EvalContext<'a> {
         &self,
         otap_batch: &'b OtapArrowRecords,
     ) -> Option<(&'b RecordBatch, DataScope)> {
+        if let Some(attrs_id) = self.attribute_identifier.as_ref() {
+            return match attrs_id {
+                AttributesIdentifier::Record(record_scope) => match record_scope {
+                    RecordScope::Child(child_kind) => match child_kind {
+                        ChildRecordKind::DataPoint => {
+                            todo!()
+                        }
+                    },
+                    RecordScope::Signal => {
+                        let payload_type = match otap_batch.signal_type() {
+                            SignalType::Logs => ArrowPayloadType::LogAttrs,
+                            SignalType::Metrics => ArrowPayloadType::MetricAttrs,
+                            SignalType::Traces=> ArrowPayloadType::SpanAttrs,
+                        };
+                        otap_batch.get(payload_type).map(|rb| (
+                            rb, DataScope::AttributesAll(*attrs_id)
+                        ))
+                    }
+                },
+                AttributesIdentifier::NonRecord(payload_type) => {
+                    todo!()
+                }
+            }
+        }
         match self.data_point_type.as_ref() {
             Some(dp_type) => otap_batch.get(dp_type.payload_type()).map(|rb| {
                 (
@@ -110,6 +157,34 @@ impl<'a> EvalContext<'a> {
                 .root_record_batch()
                 .map(|rb| (rb, DataScope::Record(RecordScope::Signal))),
         }
+    }
+
+    /// TODO: document what this is doing better
+    /// grabs the record payload type
+    pub fn payload_type(&self, otap_batch: &OtapArrowRecords) -> ArrowPayloadType {
+        if let Some(attrs_id) = self.attribute_identifier {
+            return match attrs_id {
+                AttributesIdentifier::Record(record_scope) => match record_scope {
+                    RecordScope::Child(child_kind) => match child_kind {
+                        ChildRecordKind::DataPoint => {
+                            todo!()
+                        }
+                    }
+                    RecordScope::Signal => {
+                        return match otap_batch.signal_type() {
+                            SignalType::Logs => ArrowPayloadType::LogAttrs,
+                            SignalType::Metrics => ArrowPayloadType::MetricAttrs,
+                            SignalType::Traces=> ArrowPayloadType::SpanAttrs,
+                        };
+
+                    }
+                },
+                AttributesIdentifier::NonRecord(payload_type) => payload_type
+
+            }
+        }
+
+        todo!()
     }
 
     /// return the data_point_type
@@ -170,6 +245,8 @@ impl ScopedExpr {
     /// (e.g., `logs | apply attributes { set value = value + 2 }`).
     ///
     /// Supports `Eval(DatafusionExpr)` nodes only
+    //
+    /// TODO: get rid of this
     pub(crate) fn evaluate_on_attrs_batch(
         &mut self,
         attrs_record_batch: &RecordBatch,
@@ -214,6 +291,7 @@ pub(super) fn eval_datafusion_expr_value(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> Result<Option<ScopedValue>> {
+    println!("--------- doing EVAL ---------");
     match eval {
         LeafEval::DatafusionExpr {
             logical_expr,
@@ -224,6 +302,8 @@ pub(super) fn eval_datafusion_expr_value(
             attr_key_case_sensitive,
             missing_data_passes,
         } => {
+            println!("logical_expr = {logical_expr:#?}");
+            println!("eval scope = {scope:?}");
             // resolve the source RecordBatch for this scope
             let source_rb = match scope {
                 DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_) => {
@@ -258,6 +338,9 @@ pub(super) fn eval_datafusion_expr_value(
                 }
                 DataScope::StaticScalar => Some(Cow::Borrowed(SCALAR_RECORD_BATCH_INPUT.deref())),
             };
+
+            println!("source rb:");
+            arrow::util::pretty::print_batches(&[source_rb.as_deref().unwrap().clone()]).unwrap();
 
             let source_rb = match source_rb {
                 Some(rb) => rb,
@@ -357,6 +440,9 @@ pub(super) fn join_and_eval_value(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> Result<Option<ScopedValue>> {
+
+    println!("----------- DOING JOIN AND EVAL ---------");
+
     // evaluate all children
     let num_children = children.len();
     let mut child_results = Vec::with_capacity(num_children);
@@ -388,6 +474,8 @@ pub(super) fn join_and_eval_value(
         .map(|sv| scoped_value_to_join_input(sv, otap_batch))
         .collect::<Result<Vec<_>>>()?;
 
+    println!("join inputs = {join_inputs:#?}");
+
     // perform the join
     // TODO: actually finally fix this TODO as part of this work
     // TODO in the future we should consolidate join strategy so multi-join is the only option.
@@ -396,6 +484,10 @@ pub(super) fn join_and_eval_value(
     } else {
         multi_join(&join_inputs, otap_batch)?
     };
+
+    println!("joined_rb scope = {result_scope:?}");
+    arrow::util::pretty::print_batches(&[joined_rb.clone()]).unwrap();
+
 
     // evaluate the expression on the joined RecordBatch
     let LeafEval::DatafusionExpr {
@@ -419,9 +511,18 @@ pub(super) fn join_and_eval_value(
     // project the joined batch
     let projected_rb = match projection.project_with_options(&joined_rb, projection_opts)? {
         Some(projected) => projected,
-        None => return Ok(None),
+        None => {
+            // TODO:- need to do the appropriate missing data stuff here?
+            // The reason I'm questioning this is because if all the children returned, projection
+            // should always pass?
+            return Ok(None)
+        }
     };
 
+    println!("projected_db =");
+    arrow::util::pretty::print_batches(&[projected_rb.clone()]).unwrap();
+
+    println!("expr = {logical_expr:#}");
     // handle AnyValue columns
     let any_value_indices = find_any_value_columns(projected_rb.schema_ref());
     let mut result_vals = if any_value_indices.is_empty() || *eval_anyval_as_struct {
@@ -451,6 +552,9 @@ pub(super) fn join_and_eval_value(
         DataScope::clone(&result_scope),
         &joined_rb,
     );
+
+
+    println!("result = {result:?}");
 
     Ok(Some(result))
 }

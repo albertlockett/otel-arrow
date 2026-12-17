@@ -107,26 +107,50 @@ impl PipelineStage for FilterPipelineStage {
 
     async fn execute_on_attributes(
         &mut self,
-        attrs_record_batch: RecordBatch,
+        attrs_id: AttributesIdentifier,
+        mut otap_batch: OtapArrowRecords,
         session_context: &SessionContext,
         _config_options: &ConfigOptions,
         _task_context: Arc<TaskContext>,
         exec_state: &mut ExecutionState,
-    ) -> Result<RecordBatch> {
+    ) -> Result<OtapArrowRecords> {
+
+        let eval_ctx = EvalContext::new_for_attributes(attrs_id, session_context, exec_state);
+        let attrs_payload_type = eval_ctx.payload_type(&otap_batch);
+        let Some(attrs_record_batch) = otap_batch.get(attrs_payload_type) else {
+            // nothing to do
+            return Ok(otap_batch);
+        };
         if attrs_record_batch.num_rows() == 0 {
             // nothing to do
-            return Ok(attrs_record_batch);
+            return Ok(otap_batch);
         }
 
-        let result = self.predicate.evaluate_on_attrs_batch(
-            &attrs_record_batch,
-            &EvalContext::new(session_context, exec_state),
-        )?;
+        // let result = self.predicate.evaluate_on_attrs_batch(
+        //     attrs_record_batch,
+        //     &eval_ctx,
+        // )?;
 
-        let selection_vec = scoped_value_to_boolean_array(result, attrs_record_batch.num_rows())?;
+        let Some(result) = self.predicate.execute_as_value(&otap_batch, &eval_ctx)? else {
+            // TODO - missing data?
+            todo!()
+        };
+
+        println!("scope result = {result:?}");
+
+        // TODO - do we need to line the thing up with the record? (don't think so), if so
+        // we should make it so we don't
+
+        let selection_vec = scoped_value_to_boolean_array(result.values, attrs_record_batch.num_rows())?;
         let new_batch = filter_record_batch(&attrs_record_batch, &selection_vec)?;
 
-        Ok(new_batch)
+        if new_batch.num_rows() > 0 {
+            otap_batch.set(attrs_payload_type, new_batch)?;
+        } else {
+            _ = otap_batch.remove(attrs_payload_type);
+        }
+
+        Ok(otap_batch)
     }
 
     async fn execute_on_metric_data_points(

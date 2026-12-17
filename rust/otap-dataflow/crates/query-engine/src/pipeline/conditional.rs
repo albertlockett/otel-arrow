@@ -14,7 +14,9 @@ use async_trait::async_trait;
 use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::prelude::SessionContext;
-use otel_arrow_dfe_pdata::OtapArrowRecords;
+use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_pdata::otap::{Logs, Metrics, Traces};
+use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 
 use otel_arrow_dfe_pdata::otap::filter::{
     ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool, filter_otap_batch, otap_batch_selections,
@@ -34,7 +36,7 @@ use crate::pipeline::filter::data_points::{
     filter_metric_data_points, remove_all_metric_data_points,
 };
 use crate::pipeline::filter::{align_selection_to_root, scoped_value_to_boolean_array};
-use crate::pipeline::planner::RecordType;
+use crate::pipeline::planner::{AttributesIdentifier, RecordType};
 use crate::pipeline::state::ExecutionState;
 use crate::pipeline::{BoxedPipelineStage, ParentBehavior, PipelineStage};
 
@@ -426,15 +428,22 @@ impl PipelineStage for ConditionalPipelineStage {
 
     async fn execute_on_attributes(
         &mut self,
-        attrs_record_batch: RecordBatch,
+        attrs_id: AttributesIdentifier,
+        mut otap_batch: OtapArrowRecords,
         session_ctx: &SessionContext,
         config_options: &ConfigOptions,
         task_context: Arc<TaskContext>,
         exec_state: &mut ExecutionState,
-    ) -> Result<RecordBatch> {
+    ) -> Result<OtapArrowRecords> {
+        let eval_ctx = EvalContext::new_for_attributes(attrs_id, session_ctx, exec_state);
+        let attrs_payload_type = eval_ctx.payload_type(&otap_batch);
+        let Some(attrs_record_batch) = otap_batch.get(attrs_payload_type) else {
+            // nothing to do
+            return Ok(otap_batch);
+        };
         if attrs_record_batch.num_rows() == 0 {
             // no branches would handle any rows, so nothing to do
-            return Ok(attrs_record_batch);
+            return Ok(otap_batch);
         }
 
         // keep track of the rows that were selected by previous branches
@@ -446,7 +455,11 @@ impl PipelineStage for ConditionalPipelineStage {
         let mut branch_results = Vec::with_capacity(
             self.branches.len() + if self.default_branch.is_some() { 1 } else { 0 },
         );
-
+        let mut placeholder_otap_batch = match otap_batch.signal_type() {
+            SignalType::Logs => OtapArrowRecords::Logs(Logs::default()),
+            SignalType::Traces => OtapArrowRecords::Traces(Traces::default()),
+            SignalType::Metrics => OtapArrowRecords::Metrics(Metrics::default()),
+        };
         for branch in &mut self.branches {
             if already_selected_vec.true_count() == attrs_record_batch.num_rows() {
                 // all rows have been selected by previous branches, so there is no need to continue
@@ -471,12 +484,16 @@ impl PipelineStage for ConditionalPipelineStage {
 
             // create a record batch with only the rows that match the condition and execute
             // the branch's pipeline stages on it
-            let mut branch_record_batch =
+            let branch_record_batch =
                 filter_record_batch(&attrs_record_batch, &branch_selection_vec)?;
+
+            placeholder_otap_batch.set(attrs_payload_type, branch_record_batch)?;
+
             for stage in &mut branch.pipeline_stages {
-                branch_record_batch = stage
+                placeholder_otap_batch = stage
                     .execute_on_attributes(
-                        branch_record_batch,
+                        attrs_id,
+                        placeholder_otap_batch,
                         session_ctx,
                         config_options,
                         task_context.clone(),
@@ -485,20 +502,25 @@ impl PipelineStage for ConditionalPipelineStage {
                     .await?;
             }
 
-            branch_results.push(branch_record_batch)
+            if let Some(branch_record_batch) = placeholder_otap_batch.remove(attrs_payload_type) {
+                branch_results.push(branch_record_batch)
+            }
         }
 
         // handle the default branch - e.g. the rows that did not match the condition from any of
         // the previous branches
         if already_selected_vec.true_count() != attrs_record_batch.num_rows() {
-            let mut default_branch_batch =
+            let default_branch_batch =
                 filter_record_batch(&attrs_record_batch, &not(&already_selected_vec)?)?;
+
+            placeholder_otap_batch.set(attrs_payload_type, default_branch_batch)?;
 
             if let Some(default_branch) = self.default_branch.as_mut() {
                 for stage in default_branch {
-                    default_branch_batch = stage
+                    placeholder_otap_batch = stage
                         .execute_on_attributes(
-                            default_branch_batch,
+                            attrs_id,
+                            placeholder_otap_batch,
                             session_ctx,
                             config_options,
                             task_context.clone(),
@@ -507,13 +529,20 @@ impl PipelineStage for ConditionalPipelineStage {
                         .await?;
                 }
             }
-            branch_results.push(default_branch_batch);
+            if let Some(default_branch_batch) = placeholder_otap_batch.remove(attrs_payload_type) {
+                branch_results.push(default_branch_batch);
+            }
         }
 
         // reconstruct the result by concatenating the record batches from all branches
         let final_result = concatenate_attrs_record_batches(&mut branch_results)?;
+        if final_result.num_rows() > 0 {
+            otap_batch.set(attrs_payload_type, final_result)?;
+        } else {
+            _ = otap_batch.remove(attrs_payload_type);
+        }
 
-        Ok(final_result)
+        Ok(otap_batch)
     }
 
     async fn execute_on_metric_data_points(

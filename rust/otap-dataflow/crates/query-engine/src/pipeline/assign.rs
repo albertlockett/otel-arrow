@@ -1244,15 +1244,29 @@ impl PipelineStage for AssignPipelineStage {
     /// those which reference the virtual "value" column and/or static literals.
     async fn execute_on_attributes(
         &mut self,
-        attrs_record_batch: RecordBatch,
+        attributes_id: AttributesIdentifier,
+        mut otap_batch: OtapArrowRecords,
         session_context: &SessionContext,
         _config_options: &ConfigOptions,
         _task_context: Arc<TaskContext>,
         exec_state: &mut ExecutionState,
-    ) -> Result<RecordBatch> {
+    ) -> Result<OtapArrowRecords> {
+        // // TODO: is this a hack (where we're eagerly cloning below as well)
+         let eval_ctx = EvalContext::new_for_attributes(attributes_id, session_context, exec_state);
+        // let Some((attrs_record_batch, _)) = eval_ctx.record_batch(&otap_batch) else {
+        //     todo!()
+        // };
+        // let attrs_record_batch = attrs_record_batch.clone();
+
+        let attrs_payload_type = eval_ctx.payload_type(&otap_batch);
+        let Some(attrs_record_batch) = otap_batch.get(attrs_payload_type) else {
+            // nothing to do
+            return Ok(otap_batch);
+        };
+
         if attrs_record_batch.num_rows() == 0 {
             // nothing to do
-            return Ok(attrs_record_batch);
+            return Ok(otap_batch)
         }
 
         let input_schema = attrs_record_batch.schema_ref();
@@ -1289,11 +1303,16 @@ impl PipelineStage for AssignPipelineStage {
         }
 
         // evaluate the expression
-        let mut result = self.sources[0]
-            .evaluate_on_attrs_batch(
-                &attrs_record_batch,
-                &EvalContext::new(session_context, exec_state),
-            )?
+        // let mut result = self.sources[0]
+        //     .evaluate_on_attrs_batch(
+        //         &attrs_record_batch,
+        //         &EvalContext::new(session_context, exec_state),
+        //     )?
+        //     .to_array(attrs_record_batch.num_rows())?;
+
+        // TODO no unwrap, etc
+        let mut result = self.sources[0].execute_as_value(&otap_batch, &eval_ctx).unwrap().unwrap().values
+            // TODO: if the thing is supposed to be dict encoded, this scalar broadcast is wasteful
             .to_array(attrs_record_batch.num_rows())?;
 
         // determine the "logical" type of the result (e.g. the array type, or the values if the
@@ -1410,10 +1429,15 @@ impl PipelineStage for AssignPipelineStage {
             columns[type_column_index] = Arc::new(new_type_column)
         }
 
-        Ok(RecordBatch::try_new(
+
+
+        let rb = RecordBatch::try_new(
             Arc::new(Schema::new(fields)),
             columns,
-        )?)
+        )?;
+        
+        otap_batch.set(attrs_payload_type, rb);
+        return Ok(otap_batch);
     }
 
     async fn execute_on_metric_data_points(

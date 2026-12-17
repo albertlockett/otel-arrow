@@ -29,7 +29,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::pipeline::conditional::{ConditionalPipelineStage, ConditionalPipelineStageBranch};
 use crate::pipeline::expr::{DataScope, LeafEval, RecordScope, ScopedExpr};
-use crate::pipeline::planner::{PipelinePlanner, RecordType};
+use crate::pipeline::planner::{AttributesIdentifier, PipelinePlanner, RecordType};
 use crate::pipeline::state::ExecutionState;
 use crate::table::RecordBatchPartitionStream;
 
@@ -96,14 +96,17 @@ pub trait PipelineStage {
     /// Not all pipeline stages are required to support this, and the default is that it is not
     /// supported. If an type chooses to implement this, it should also implement
     /// `supports_exec_on_attributes` and return `true`.
+    ///
+    /// TODO: should the return type here just be OtapArrowRecords like the other methods
     async fn execute_on_attributes(
         &mut self,
-        _attrs_record_batch: RecordBatch,
+        _attrs_id: AttributesIdentifier,
+        _otap_batch: OtapArrowRecords,
         _session_context: &SessionContext,
         _config_options: &ConfigOptions,
         _task_context: Arc<TaskContext>,
         _exec_state: &mut ExecutionState,
-    ) -> Result<RecordBatch> {
+    ) -> Result<OtapArrowRecords> {
         return Err(Error::ExecutionError {
             cause: "Unexpected invocation of pipeline stage that does not support processing attributes".into()
         });
