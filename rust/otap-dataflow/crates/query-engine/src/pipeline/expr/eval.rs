@@ -112,40 +112,6 @@ impl<'a> EvalContext<'a> {
         }
     }
 
-    /// Returns the record batch whose rows are the records being evaluated, with its data
-    /// scope: the data points batch when evaluating metric data points, otherwise the root
-    /// batch. Returns `None` if that batch is absent.
-    pub(crate) fn record_batch<'b>(
-        &self,
-        otap_batch: &'b OtapArrowRecords,
-    ) -> Option<(&'b RecordBatch, DataScope)> {
-        if let Some(attrs_id) = self.attribute_identifier.as_ref() {
-            return match attrs_id {
-                AttributesIdentifier::Record => {
-                    let payload_type = match otap_batch.signal_type() {
-                        SignalType::Logs => ArrowPayloadType::LogAttrs,
-                        SignalType::Metrics => ArrowPayloadType::MetricAttrs,
-                        SignalType::Traces => ArrowPayloadType::SpanAttrs,
-                    };
-                    otap_batch
-                        .get(payload_type)
-                        .map(|rb| (rb, DataScope::AttributesAll(*attrs_id)))
-                }
-                AttributesIdentifier::NonRecord(payload_type) => otap_batch
-                    .get(*payload_type)
-                    .map(|rb| (rb, DataScope::AttributesAll(*attrs_id))),
-            };
-        }
-        match self.data_point_type.as_ref() {
-            Some(_dp_type) => otap_batch
-                .get(_dp_type.payload_type())
-                .map(|rb| (rb, DataScope::Record)),
-            None => otap_batch
-                .root_record_batch()
-                .map(|rb| (rb, DataScope::Record)),
-        }
-    }
-
     /// TODO: document what this is doing better
     /// grabs the record payload type
     pub fn payload_type(&self, otap_batch: &OtapArrowRecords) -> ArrowPayloadType {
@@ -169,35 +135,6 @@ impl<'a> EvalContext<'a> {
     /// return the data_point_type
     pub fn data_point_type(&self) -> Option<&MetricDataPointType> {
         self.data_point_type.as_ref()
-    }
-
-    /// Returns the record batch for the current evaluation scope:
-    /// - In attribute context: the attribute batch (LogAttrs/MetricAttrs/SpanAttrs)
-    /// - In data-point context: the data-point batch (Gauge/Sum/Histogram/etc.)
-    /// - Default: the root signal batch
-    pub(crate) fn current_batch<'b>(
-        &self,
-        otap_batch: &'b OtapArrowRecords,
-    ) -> Option<&'b RecordBatch> {
-        self.record_batch(otap_batch).map(|(rb, _)| rb)
-    }
-
-    /// Returns the data-point batch when in data-point context, otherwise None.
-    pub(crate) fn parent_batch<'b>(
-        &self,
-        otap_batch: &'b OtapArrowRecords,
-    ) -> Option<&'b RecordBatch> {
-        self.data_point_type
-            .as_ref()
-            .and_then(|dp_type| otap_batch.get(dp_type.payload_type()))
-    }
-
-    /// Returns the root signal batch.
-    pub(crate) fn root_batch<'b>(
-        &self,
-        otap_batch: &'b OtapArrowRecords,
-    ) -> Option<&'b RecordBatch> {
-        otap_batch.root_record_batch()
     }
 
     pub fn state(&'a self) -> &'a ExecutionState {
@@ -315,15 +252,8 @@ pub(super) fn eval_datafusion_expr_value(
                 // When evaluating in data-point context, Record means the data-point batch.
                 // Otherwise, Record means the root signal batch.
                 DataScope::Record => {
-                    if let Some(ref attrs_id) = eval_ctx.attribute_identifier {
-                        let payload_type = eval_ctx.payload_type(otap_batch);
-                        otap_batch.get(payload_type).map(Cow::Borrowed)
-                    } else if eval_ctx.data_point_type.is_some() {
-                        let dp_type = eval_ctx.data_point_type.as_ref().unwrap();
-                        otap_batch.get(dp_type.payload_type()).map(Cow::Borrowed)
-                    } else {
-                        otap_batch.root_record_batch().map(Cow::Borrowed)
-                    }
+                    let record_payload_type = eval_ctx.payload_type(otap_batch);
+                    otap_batch.get(record_payload_type).map(Cow::Borrowed)
                 }
                 DataScope::Parent(_) => otap_batch.root_record_batch().map(Cow::Borrowed),
                 DataScope::Attribute(attrs_id, key, path) => {
