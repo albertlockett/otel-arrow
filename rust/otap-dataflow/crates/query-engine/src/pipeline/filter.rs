@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::pipeline::expr::eval::{EvalContext, align_value_to_record};
 use crate::pipeline::expr::types::MetricDataPointType;
-use crate::pipeline::expr::{DataScope, ScopedExpr, ScopedValue, eval::resolve_attrs_payload_type};
+use crate::pipeline::expr::{DataScope, ScopedExpr, ScopedValue};
 use crate::pipeline::planner::{AttributesIdentifier, RecordType};
 use crate::pipeline::state::ExecutionState;
 use crate::pipeline::{ParentBehavior, PipelineStage};
@@ -447,7 +447,7 @@ fn align_selection_vec_from_attrs(
         })?;
 
     // get the id column from the root batch for this attribute type
-    let attrs_payload_type = resolve_attrs_payload_type(attrs_id, otap_batch, eval_context)?;
+    let attrs_payload_type = eval_context.attrs_payload_type(otap_batch, attrs_id);
     let id_col = match UInt16Type::get_id_col_from_parent(root_rb, attrs_payload_type)? {
         Some(MaybeDictArrayAccessor::Native(id_col)) => id_col,
         Some(_) => {

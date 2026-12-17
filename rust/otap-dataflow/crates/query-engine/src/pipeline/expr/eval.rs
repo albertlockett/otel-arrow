@@ -132,6 +132,27 @@ impl<'a> EvalContext<'a> {
         }
     }
 
+    pub fn attrs_payload_type(
+        &self,
+        otap_batch: &OtapArrowRecords,
+        attrs_id: &AttributesIdentifier,
+    ) -> ArrowPayloadType {
+        match *attrs_id {
+            AttributesIdentifier::Record => {
+                if let Some(dp_type) = self.data_point_type.as_ref() {
+                    dp_type.dp_attrs_payload_type()
+                } else {
+                    match otap_batch.root_payload_type() {
+                        ArrowPayloadType::Logs => ArrowPayloadType::LogAttrs,
+                        ArrowPayloadType::Spans => ArrowPayloadType::SpanAttrs,
+                        _ => ArrowPayloadType::MetricAttrs,
+                    }
+                }
+            }
+            AttributesIdentifier::NonRecord(payload_type) => payload_type,
+        }
+    }
+
     /// return the data_point_type
     pub fn data_point_type(&self) -> Option<&MetricDataPointType> {
         self.data_point_type.as_ref()
@@ -257,8 +278,7 @@ pub(super) fn eval_datafusion_expr_value(
                 }
                 DataScope::Parent(_) => otap_batch.root_record_batch().map(Cow::Borrowed),
                 DataScope::Attribute(attrs_id, key, path) => {
-                    let attrs_payload_type =
-                        resolve_attrs_payload_type(attrs_id, otap_batch, eval_ctx)?;
+                    let attrs_payload_type = eval_ctx.attrs_payload_type(otap_batch, attrs_id);
                     otap_batch
                         .get(attrs_payload_type)
                         .map(|rb| project_attrs(rb, key.as_str(), path, *attr_key_case_sensitive))
@@ -267,8 +287,7 @@ pub(super) fn eval_datafusion_expr_value(
                         .map(Cow::Owned)
                 }
                 DataScope::AttributesAll(attrs_id) => {
-                    let attrs_payload_type =
-                        resolve_attrs_payload_type(attrs_id, otap_batch, eval_ctx)?;
+                    let attrs_payload_type = eval_ctx.attrs_payload_type(otap_batch, attrs_id);
                     otap_batch.get(attrs_payload_type).map(Cow::Borrowed)
                 }
                 DataScope::StaticScalar => Some(Cow::Borrowed(SCALAR_RECORD_BATCH_INPUT.deref())),
@@ -736,22 +755,6 @@ fn evaluate_with_anyval_partitions(
 
         let stitched = stitch_partitioned_results(partition_results, total_rows)?;
         Ok(ColumnarValue::Array(stitched))
-    }
-}
-
-/// Resolve the `ArrowPayloadType` for an attribute scope identifier.
-pub(crate) fn resolve_attrs_payload_type(
-    attrs_id: &AttributesIdentifier,
-    otap_batch: &OtapArrowRecords,
-    eval_ctx: &EvalContext<'_>,
-) -> Result<ArrowPayloadType> {
-    match *attrs_id {
-        AttributesIdentifier::Record => Ok(match otap_batch.root_payload_type() {
-            ArrowPayloadType::Logs => ArrowPayloadType::LogAttrs,
-            ArrowPayloadType::Spans => ArrowPayloadType::SpanAttrs,
-            _ => ArrowPayloadType::MetricAttrs,
-        }),
-        AttributesIdentifier::NonRecord(payload_type) => Ok(payload_type),
     }
 }
 
