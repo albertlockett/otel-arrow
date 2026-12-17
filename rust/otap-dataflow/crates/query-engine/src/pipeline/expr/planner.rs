@@ -74,6 +74,7 @@ pub(crate) struct ExprPlanner<'a> {
 pub(crate) struct PlannedOp {
     pub expr: ScopedExpr,
     pub expr_type: ExprLogicalType,
+    // TODO: get rid of this field
     pub requires_dict_downcast: bool,
 }
 
@@ -780,7 +781,7 @@ impl<'a> ExprPlanner<'a> {
 
         let expr = ScopedExpr::JoinAndEval {
             children,
-            eval: LeafEval::new_df_expr(logical_expr, false)?,
+            eval: LeafEval::new_df_expr(logical_expr, df_udf.requires_dict_downcast)?,
             join_kind: JoinKind::Inner,
             missing_data: MissingDataBehaviour::PropagateMissing,
             short_circuit: None,

@@ -461,6 +461,11 @@ pub(super) fn join_and_eval_value(
         });
     };
 
+    println!("joined_scope = {result_scope:?}");
+    println!("joined rb = ");
+    arrow::util::pretty::print_batches(&[joined_rb.clone()]).unwrap();
+    println!("projection_opts = {projection_opts:#?}");
+
     // project the joined batch
     let projected_rb = match projection.project_with_options(&joined_rb, projection_opts)? {
         Some(projected) => projected,
