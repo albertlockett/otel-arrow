@@ -48,7 +48,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::error::{Error, Result};
-use crate::pipeline::expr::{DataScope, RecordScope, arg_column_name};
+use crate::pipeline::expr::{DataScope, arg_column_name};
 use crate::pipeline::planner::AttributesIdentifier;
 
 /// Input to the join module, representing an evaluated expression result with its scope
@@ -71,8 +71,8 @@ pub(crate) struct JoinInput {
 
 impl JoinInput {
     pub fn new(values: ColumnarValue, data_scope: Rc<DataScope>, source: &RecordBatch) -> Self {
-        let is_root = *data_scope == DataScope::Record(RecordScope::Signal)
-            || matches!(data_scope.as_ref(), DataScope::RootParent(_));
+        let is_root =
+            *data_scope == DataScope::Record || matches!(data_scope.as_ref(), DataScope::Parent(_));
 
         let mut result = Self {
             values,
@@ -157,19 +157,13 @@ pub fn join<'a>(
             let join_result = EqualScopeJoin::default().join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
         }
-        (
-            DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_),
-            DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_),
-        ) => {
+        (DataScope::Record | DataScope::Parent(_), DataScope::Record | DataScope::Parent(_)) => {
             let join_result = EqualScopeJoin::default().join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
         }
         // Child record (e.g. data point) joining to root record: broadcast parent values
         // to each child row via child.parent_id -> root.id.
-        (
-            DataScope::Record(RecordScope::Child(_)),
-            DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_),
-        ) => {
+        (DataScope::ChildRecord, DataScope::Record | DataScope::Parent(_)) => {
             let join_exec = ChildRecordToRootJoin;
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
@@ -195,21 +189,21 @@ pub fn join<'a>(
         // Child records (e.g. data points) joining to non-record attributes (resource/scope)
         // require a two-hop join through the root batch.
         (
-            DataScope::Record(RecordScope::Child(_)),
+            DataScope::ChildRecord,
             DataScope::Attribute(AttributesIdentifier::NonRecord(pt), _, _),
         ) => {
             let join_exec = ChildRecordToNonRecordAttrsJoin::new(*pt);
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
         }
-        (DataScope::Record(_) | DataScope::RootParent(_), DataScope::Attribute(attr_id, _, _)) => {
+        (DataScope::Record | DataScope::Parent(_), DataScope::Attribute(attr_id, _, _)) => {
             let join_exec = RecordToAttributesJoin::new(*attr_id);
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
         }
-        (DataScope::Attribute(attr_id, _, _), DataScope::Record(_) | DataScope::RootParent(_)) => {
+        (DataScope::Attribute(attr_id, _, _), DataScope::Record | DataScope::Parent(_)) => {
             match attr_id {
-                AttributesIdentifier::Record(_) => {
+                AttributesIdentifier::Record => {
                     let join_exec = RecordAttrsToRecordJoin::new();
                     let join_result = join_exec.join(left, right, otap_batch)?;
                     Ok((join_result, left.data_scope.clone()))
@@ -221,12 +215,12 @@ pub fn join<'a>(
                 }
             }
         }
-        (DataScope::Record(_) | DataScope::RootParent(_), DataScope::AttributesAll(_)) => {
+        (DataScope::Record | DataScope::Parent(_), DataScope::AttributesAll(_)) => {
             let join_exec = AttributesAllSelectionVecJoin::new(false);
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
         }
-        (DataScope::AttributesAll(_), DataScope::Record(_) | DataScope::RootParent(_)) => {
+        (DataScope::AttributesAll(_), DataScope::Record | DataScope::Parent(_)) => {
             let join_exec = AttributesAllSelectionVecJoin::new(true);
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, right.data_scope.clone()))
@@ -257,8 +251,8 @@ pub fn is_one_to_many(
     right_attrs_id: &AttributesIdentifier,
 ) -> bool {
     match (left_attrs_id, right_attrs_id) {
-        (AttributesIdentifier::Record(_), _) => false,
-        (AttributesIdentifier::NonRecord(_), AttributesIdentifier::Record(_)) => true,
+        (AttributesIdentifier::Record, _) => false,
+        (AttributesIdentifier::NonRecord(_), AttributesIdentifier::Record) => true,
         (AttributesIdentifier::NonRecord(left), AttributesIdentifier::NonRecord(right)) => {
             *left == ArrowPayloadType::ResourceAttrs && *right == ArrowPayloadType::ScopeAttrs
         }
@@ -320,7 +314,7 @@ fn compute_join_alignment(
                 ))
             }
         }
-        (DataScope::Record(_) | DataScope::RootParent(_), DataScope::Attribute(attr_id, _, _)) => {
+        (DataScope::Record | DataScope::Parent(_), DataScope::Attribute(attr_id, _, _)) => {
             let exec = RecordToAttributesJoin::new(*attr_id);
             let indices = exec.rows_to_take(left, right, otap_batch)?;
             Ok((
@@ -328,9 +322,9 @@ fn compute_join_alignment(
                 left.data_scope.clone(),
             ))
         }
-        (DataScope::Attribute(attr_id, _, _), DataScope::Record(_) | DataScope::RootParent(_)) => {
+        (DataScope::Attribute(attr_id, _, _), DataScope::Record | DataScope::Parent(_)) => {
             match attr_id {
-                AttributesIdentifier::Record(_) => {
+                AttributesIdentifier::Record => {
                     let exec = RecordAttrsToRecordJoin::new();
                     let indices = exec.rows_to_take(left, right, otap_batch)?;
                     Ok((
@@ -717,7 +711,7 @@ fn get_attrs_id_values<'a>(
     attrs_id: &'a AttributesIdentifier,
 ) -> Result<&'a UInt16Array> {
     match attrs_id {
-        AttributesIdentifier::Record(_) => {
+        AttributesIdentifier::Record => {
             let id_col = root_batch
                 .column_by_name(consts::ID)
                 .ok_or_else(|| missing_column_err(consts::ID))?;
@@ -987,14 +981,11 @@ impl JoinExec for RecordToAttributesJoin {
         // choose the correct ID column type; child record batches (such as metric data points)
         // have a u32 ID column. by contrast non-child records (such as the root signal type) have
         // a u16 ID column
-        let is_u32_ids = matches!(
-            left.data_scope.as_ref(),
-            DataScope::Record(RecordScope::Child(_))
-        );
+        let is_u32_ids = matches!(left.data_scope.as_ref(), DataScope::ChildRecord);
 
         let left_ids = if !is_u32_ids {
             match self.attrs_id {
-                AttributesIdentifier::Record(_) => left.ids.as_ref(),
+                AttributesIdentifier::Record => left.ids.as_ref(),
                 AttributesIdentifier::NonRecord(payload_type) => match payload_type {
                     ArrowPayloadType::ResourceAttrs => left.resource_ids.as_ref(),
                     ArrowPayloadType::ScopeAttrs => left.scope_ids.as_ref(),
@@ -1227,7 +1218,7 @@ impl JoinExec for RecordAttrsToRecordJoin {
         // a u16 ID column
         let is_u32_ids = matches!(
             left.data_scope.as_ref(),
-            DataScope::Attribute(AttributesIdentifier::Record(RecordScope::Child(_)), _, _)
+            DataScope::Attribute(AttributesIdentifier::Record, _, _)
         );
 
         if is_u32_ids {
@@ -1431,7 +1422,7 @@ impl JoinExec for AttributeToSameAttributeJoin {
         // a u16 ID column
         let is_u32_ids = matches!(
             left.data_scope.as_ref(),
-            DataScope::Attribute(AttributesIdentifier::Record(RecordScope::Child(_)), _, _)
+            DataScope::Attribute(AttributesIdentifier::Record, _, _)
         );
 
         if is_u32_ids {
@@ -1683,10 +1674,10 @@ impl AttributesAllSelectionVecJoin {
     fn extract_probe_ids(input: &JoinInput, attrs_id: AttributesIdentifier) -> Result<&ArrayRef> {
         if matches!(
             input.data_scope.as_ref(),
-            DataScope::Record(_) | DataScope::RootParent(_)
+            DataScope::Record | DataScope::Parent(_)
         ) {
             match attrs_id {
-                AttributesIdentifier::Record(_) => input.ids.as_ref(),
+                AttributesIdentifier::Record => input.ids.as_ref(),
                 AttributesIdentifier::NonRecord(payload) => match payload {
                     ArrowPayloadType::ResourceAttrs => input.resource_ids.as_ref(),
                     ArrowPayloadType::ScopeAttrs => input.scope_ids.as_ref(),
@@ -2070,11 +2061,11 @@ mod test {
     fn test_multi_join_single_result_returns_single_column() {
         let otap_batch = empty_otap_batch();
         let values: ArrayRef = Arc::new(Int64Array::from(vec![10, 20, 30]));
-        let result = make_result(values, DataScope::Record(RecordScope::Signal));
+        let result = make_result(values, DataScope::Record);
 
         let (rb, scope) = multi_join(&[result], &otap_batch).unwrap();
 
-        assert_eq!(*scope, DataScope::Record(RecordScope::Signal));
+        assert_eq!(*scope, DataScope::Record);
         assert_eq!(rb.num_columns(), 1);
         assert_eq!(rb.num_rows(), 3);
         assert_eq!(rb.schema().field(0).name(), "arg_0");

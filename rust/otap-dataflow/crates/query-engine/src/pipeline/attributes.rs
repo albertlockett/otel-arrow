@@ -13,8 +13,6 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::pipeline::expr::ChildRecordKind;
-use crate::pipeline::expr::RecordScope;
 use crate::pipeline::expr::types::MetricDataPointType;
 use crate::pipeline::planner::{AttributesIdentifier, RecordType};
 use crate::pipeline::state::ExecutionState;
@@ -47,19 +45,11 @@ impl PipelineStage for AttributeTransformPipelineStage {
         _exec_state: &mut ExecutionState,
     ) -> Result<OtapArrowRecords> {
         let attrs_payload_type = match self.attrs_id {
-            AttributesIdentifier::Record(RecordScope::Signal) => match otap_batch {
+            AttributesIdentifier::Record => match otap_batch {
                 OtapArrowRecords::Logs(_) => ArrowPayloadType::LogAttrs,
                 OtapArrowRecords::Traces(_) => ArrowPayloadType::SpanAttrs,
                 _ => ArrowPayloadType::MetricAttrs,
             },
-            AttributesIdentifier::Record(RecordScope::Child(ChildRecordKind::DataPoint)) => {
-                return Err(Error::InvalidPipelineError {
-                    cause: "Encountered non-signal scoped attributes identifier \
-                        when executing pipeline for signal"
-                        .into(),
-                    query_location: Default::default(),
-                });
-            }
             AttributesIdentifier::NonRecord(payload_type) => payload_type,
         };
 
@@ -94,7 +84,7 @@ impl PipelineStage for AttributeTransformPipelineStage {
         match record_type {
             RecordType::Signal(_) => true,
             RecordType::DataPoint(_) => {
-                matches!(self.attrs_id, AttributesIdentifier::Record(_))
+                matches!(self.attrs_id, AttributesIdentifier::Record)
             }
             RecordType::Attributes => false,
         }

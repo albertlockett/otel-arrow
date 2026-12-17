@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::pipeline::conditional::{ConditionalPipelineStage, ConditionalPipelineStageBranch};
-use crate::pipeline::expr::{DataScope, LeafEval, RecordScope, ScopedExpr};
+use crate::pipeline::expr::{DataScope, LeafEval, ScopedExpr};
 use crate::pipeline::planner::{AttributesIdentifier, PipelinePlanner, RecordType};
 use crate::pipeline::state::ExecutionState;
 use crate::table::RecordBatchPartitionStream;
@@ -530,7 +530,7 @@ impl Pipeline {
         metric_type: MetricType,
     ) -> Result<BoxedPipelineStage> {
         let predicate = ScopedExpr::Eval {
-            scope: DataScope::Record(RecordScope::Signal),
+            scope: DataScope::Record,
             eval: LeafEval::new_df_expr(
                 col(consts::METRIC_TYPE).eq(lit(metric_type as u8)),
                 false,

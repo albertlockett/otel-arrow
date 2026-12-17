@@ -76,9 +76,7 @@ use crate::pipeline::expr::types::{
     ExprLogicalType, MetricDataPointType, attribute_field_type, data_point_field_type,
     field_supports_dict_encoding, nested_struct_field_type, root_field_type,
 };
-use crate::pipeline::expr::{
-    ChildRecordKind, DataScope, RecordScope, RootParentStruct, ScopedExpr, ScopedValue,
-};
+use crate::pipeline::expr::{DataScope, RootParentStruct, ScopedExpr, ScopedValue};
 use crate::pipeline::planner::{AttributesIdentifier, ColumnAccessor, RecordType};
 use crate::pipeline::project::anyval::{
     attempt_coerce_value_column_from_any_value_struct_column, fill_null_type_as_empty,
@@ -245,6 +243,7 @@ impl AssignPipelineStage {
                 scoped_value,
                 dest_scope,
                 dest_column_name,
+                eval_ctx,
             );
         }
 
@@ -311,8 +310,11 @@ impl AssignPipelineStage {
             DataScope::Attribute(attrs_id, _, _) | DataScope::AttributesAll(attrs_id) => {
                 Some(attrs_id)
             }
-            // already aligned to the record / scalar, no alignment needed ..
-            DataScope::Record(_) | DataScope::RootParent(_) | DataScope::StaticScalar => None,
+            // already aligned to the record / scalar / child record, no alignment needed ..
+            DataScope::Record
+            | DataScope::Parent(_)
+            | DataScope::StaticScalar
+            | DataScope::ChildRecord => None,
         };
 
         if let Some(attrs_id) = source_scope_attrs_id {
@@ -350,6 +352,7 @@ impl AssignPipelineStage {
         scoped_value: ScopedValue,
         dest_scope: &DataScope,
         dest_column_name: &str,
+        eval_ctx: &EvalContext<'_>,
     ) -> Result<OtapArrowRecords> {
         let Some(root_batch) = otap_batch.root_record_batch() else {
             // nothing to do
@@ -374,10 +377,9 @@ impl AssignPipelineStage {
                     Rc::new(dest_scope.clone()),
                     root_batch,
                 ),
-                &scoped_value_to_join_input(scoped_value, &otap_batch)?,
+                &scoped_value_to_join_input(scoped_value, &otap_batch, eval_ctx)?,
                 &OtapArrowRecords::Logs(Logs::default()),
             )?;
-
             values = take(&values, &vals_take_indices, None)?;
         }
 
@@ -530,6 +532,7 @@ impl AssignPipelineStage {
         dest_scope: &Rc<DataScope>,
         dest_column_name: &str,
         dest_field_name: &str,
+        eval_ctx: &EvalContext<'_>,
     ) -> Result<OtapArrowRecords> {
         let root_batch = match otap_batch.root_record_batch() {
             Some(rb) => rb,
@@ -567,7 +570,7 @@ impl AssignPipelineStage {
         )?;
 
         // Check if the source rows are already aligned with the root batch rows.
-        // Scalars broadcast to any row count; Root and RootParent both live in the root batch
+        // Scalars broadcast to any row count; Root and Parent both live in the root batch
         // so their row order matches. If the source is an Attributes batch, it has fewer rows
         // (one per scope/resource) than the root batch (one per log/span/metric), so we need
         // a join to expand and reorder the values to match the root batch row count.
@@ -575,7 +578,7 @@ impl AssignPipelineStage {
             || &scoped_value.scope == dest_scope.as_ref()
             || matches!(
                 scoped_value.scope,
-                DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_)
+                DataScope::Record | DataScope::Parent(_) | DataScope::ChildRecord
             );
 
         if !already_aligned {
@@ -590,7 +593,7 @@ impl AssignPipelineStage {
                     Rc::clone(dest_scope),
                     root_batch,
                 ),
-                &scoped_value_to_join_input(scoped_value, &otap_batch)?,
+                &scoped_value_to_join_input(scoped_value, &otap_batch, eval_ctx)?,
                 &OtapArrowRecords::Logs(Logs::default()),
             )?;
 
@@ -612,6 +615,7 @@ impl AssignPipelineStage {
         attrs_record_batch: Cow<'_, RecordBatch>,
         eval_results: &mut [Option<ScopedValue>],
         dest_attrs_id: AttributesIdentifier,
+        eval_ctx: &EvalContext<'_>,
     ) -> Result<RecordBatch>
     where
         u32: From<<T as ArrowPrimitiveType>::Native>,
@@ -701,7 +705,7 @@ impl AssignPipelineStage {
                 //
                 // the ScopedValue converted to a JoinInput below. The conversion consumes the it,
                 // so extract the values array first
-                let eval_result = scoped_value_to_join_input(scoped_value, otap_batch)?;
+                let eval_result = scoped_value_to_join_input(scoped_value, otap_batch, eval_ctx)?;
                 let ColumnarValue::Array(ref result_values) = eval_result.values else {
                     unreachable!("expected ColumnarResult::Array")
                 };
@@ -726,13 +730,13 @@ impl AssignPipelineStage {
                                 .rows_to_take(left_join_input, &eval_result, otap_batch)?
                         }
                     }
-                    DataScope::Record(_) | DataScope::RootParent(_) => {
-                        RecordAttrsToRecordJoin::new().rows_to_take(
-                            left_join_input,
-                            &eval_result,
-                            otap_batch,
-                        )?
-                    }
+                    DataScope::Record | DataScope::Parent(_) => RecordAttrsToRecordJoin::new()
+                        .rows_to_take(left_join_input, &eval_result, otap_batch)?,
+                    DataScope::ChildRecord => RecordAttrsToRecordJoin::new().rows_to_take(
+                        left_join_input,
+                        &eval_result,
+                        otap_batch,
+                    )?,
                     DataScope::StaticScalar => {
                         // safety: if the data scope was scalar, the result would have also been a
                         // Scalar which would have been handled above where we checked the
@@ -781,6 +785,7 @@ impl AssignPipelineStage {
         attrs_record_batch: Cow<'_, RecordBatch>,
         eval_results: &mut [Option<ScopedValue>],
         dest_attrs_id: AttributesIdentifier,
+        eval_ctx: &EvalContext<'_>,
     ) -> Result<RecordBatch> {
         let key_column = attrs_record_batch
             .column_by_name(consts::ATTRIBUTE_KEY)
@@ -833,7 +838,7 @@ impl AssignPipelineStage {
             let aligned_values = if let ColumnarValue::Scalar(s) = scoped_value.values {
                 ColumnarValue::Scalar(s)
             } else {
-                let eval_result = scoped_value_to_join_input(scoped_value, otap_batch)?;
+                let eval_result = scoped_value_to_join_input(scoped_value, otap_batch, eval_ctx)?;
                 let ColumnarValue::Array(ref result_values) = eval_result.values else {
                     unreachable!("expected ColumnarResult::Array")
                 };
@@ -858,13 +863,13 @@ impl AssignPipelineStage {
                                 .rows_to_take(left_join_input, &eval_result, otap_batch)?
                         }
                     }
-                    DataScope::Record(_) | DataScope::RootParent(_) => {
-                        RecordAttrsToRecordJoin::new().rows_to_take(
-                            left_join_input,
-                            &eval_result,
-                            otap_batch,
-                        )?
-                    }
+                    DataScope::Record | DataScope::Parent(_) => RecordAttrsToRecordJoin::new()
+                        .rows_to_take(left_join_input, &eval_result, otap_batch)?,
+                    DataScope::ChildRecord => RecordAttrsToRecordJoin::new().rows_to_take(
+                        left_join_input,
+                        &eval_result,
+                        otap_batch,
+                    )?,
                     DataScope::StaticScalar => unreachable!("unexpected array for scalar scope"),
                 };
 
@@ -1005,7 +1010,7 @@ impl PipelineStage for AssignPipelineStage {
     ) -> Result<OtapArrowRecords> {
         // if we're assigning to attributes, do it as a bulk attribute upsert for best performance
         if let ColumnAccessor::Attributes(attrs_id, _) = &self.dest_columns[0] {
-            if matches!(attrs_id, AttributesIdentifier::Record(_)) {
+            if matches!(attrs_id, AttributesIdentifier::Record) {
                 self.fill_root_id_column_nulls(&mut otap_batch, exec_state)?;
             }
 
@@ -1027,7 +1032,7 @@ impl PipelineStage for AssignPipelineStage {
             }
 
             let (attrs_payload_type, id_column) = match *attrs_id {
-                AttributesIdentifier::Record(RecordScope::Signal) => {
+                AttributesIdentifier::Record => {
                     let attrs_payload_type = match otap_batch {
                         OtapArrowRecords::Logs(_) => ArrowPayloadType::LogAttrs,
                         OtapArrowRecords::Metrics(_) => ArrowPayloadType::MetricAttrs,
@@ -1035,14 +1040,6 @@ impl PipelineStage for AssignPipelineStage {
                     };
                     let id_col = root_record_batch.column_by_name(consts::ID);
                     (attrs_payload_type, id_col)
-                }
-                AttributesIdentifier::Record(RecordScope::Child(child)) => {
-                    return Err(Error::InvalidPipelineError {
-                        cause: format!(
-                            "Cannot assign attribute of child {child:?} when executing pipeline on signal"
-                        ),
-                        query_location: Default::default(),
-                    });
                 }
                 AttributesIdentifier::NonRecord(payload_type) => {
                     let struct_col_name = match payload_type {
@@ -1095,12 +1092,15 @@ impl PipelineStage for AssignPipelineStage {
                 }
             };
 
+            let eval_ctx = EvalContext::new(session_context, exec_state);
+
             let new_attrs = self.assign_to_attributes::<UInt16Type>(
                 &otap_batch,
                 id_column.cloned(),
                 attrs_record_batch,
                 &mut eval_results,
                 *attrs_id,
+                &eval_ctx,
             )?;
 
             otap_batch.set(attrs_payload_type, new_attrs)?;
@@ -1108,30 +1108,20 @@ impl PipelineStage for AssignPipelineStage {
         }
 
         if let ColumnAccessor::NestedAttribute(attrs_id, _, _) = &self.dest_columns[0] {
+            let eval_ctx = EvalContext::new(session_context, exec_state);
             let mut eval_results = Vec::new();
             for source in &mut self.sources {
-                let eval_result = source.execute_as_value(
-                    &otap_batch,
-                    &EvalContext::new(session_context, exec_state),
-                )?;
+                let eval_result = source.execute_as_value(&otap_batch, &eval_ctx)?;
                 eval_results.push(eval_result);
             }
 
             let attrs_payload_type = match *attrs_id {
-                AttributesIdentifier::Record(RecordScope::Signal) => match otap_batch {
+                AttributesIdentifier::Record => match otap_batch {
                     OtapArrowRecords::Logs(_) => ArrowPayloadType::LogAttrs,
                     OtapArrowRecords::Metrics(_) => ArrowPayloadType::MetricAttrs,
                     OtapArrowRecords::Traces(_) => ArrowPayloadType::SpanAttrs,
                 },
                 AttributesIdentifier::NonRecord(payload_type) => payload_type,
-                AttributesIdentifier::Record(RecordScope::Child(child)) => {
-                    return Err(Error::InvalidPipelineError {
-                        cause: format!(
-                            "Cannot assign nested attribute of child {child:?} when executing pipeline on signal"
-                        ),
-                        query_location: Default::default(),
-                    });
-                }
             };
 
             let Some(attrs_record_batch) = otap_batch.get(attrs_payload_type) else {
@@ -1143,6 +1133,7 @@ impl PipelineStage for AssignPipelineStage {
                 Cow::Borrowed(attrs_record_batch),
                 &mut eval_results,
                 *attrs_id,
+                &eval_ctx,
             )?;
             otap_batch.set(attrs_payload_type, new_attrs)?;
             return Ok(otap_batch);
@@ -1187,6 +1178,7 @@ impl PipelineStage for AssignPipelineStage {
                             dest_scope,
                             struct_col_name,
                             field_name,
+                            &eval_ctx,
                         ),
                         None => {
                             self.assign_null_struct_field(otap_batch, struct_col_name, field_name)
@@ -1252,7 +1244,7 @@ impl PipelineStage for AssignPipelineStage {
         exec_state: &mut ExecutionState,
     ) -> Result<OtapArrowRecords> {
         // // TODO: is this a hack (where we're eagerly cloning below as well)
-         let eval_ctx = EvalContext::new_for_attributes(attributes_id, session_context, exec_state);
+        let eval_ctx = EvalContext::new_for_attributes(attributes_id, session_context, exec_state);
         // let Some((attrs_record_batch, _)) = eval_ctx.record_batch(&otap_batch) else {
         //     todo!()
         // };
@@ -1266,7 +1258,7 @@ impl PipelineStage for AssignPipelineStage {
 
         if attrs_record_batch.num_rows() == 0 {
             // nothing to do
-            return Ok(otap_batch)
+            return Ok(otap_batch);
         }
 
         let input_schema = attrs_record_batch.schema_ref();
@@ -1311,7 +1303,11 @@ impl PipelineStage for AssignPipelineStage {
         //     .to_array(attrs_record_batch.num_rows())?;
 
         // TODO no unwrap, etc
-        let mut result = self.sources[0].execute_as_value(&otap_batch, &eval_ctx).unwrap().unwrap().values
+        let mut result = self.sources[0]
+            .execute_as_value(&otap_batch, &eval_ctx)
+            .unwrap()
+            .unwrap()
+            .values
             // TODO: if the thing is supposed to be dict encoded, this scalar broadcast is wasteful
             .to_array(attrs_record_batch.num_rows())?;
 
@@ -1429,13 +1425,8 @@ impl PipelineStage for AssignPipelineStage {
             columns[type_column_index] = Arc::new(new_type_column)
         }
 
+        let rb = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
 
-
-        let rb = RecordBatch::try_new(
-            Arc::new(Schema::new(fields)),
-            columns,
-        )?;
-        
         otap_batch.set(attrs_payload_type, rb);
         return Ok(otap_batch);
     }
@@ -1470,6 +1461,7 @@ impl PipelineStage for AssignPipelineStage {
                         eval_result,
                         metrics_dp_rb,
                         &otap_batch,
+                        &eval_ctx,
                     )?);
                 }
 
@@ -1502,6 +1494,7 @@ impl PipelineStage for AssignPipelineStage {
                     attrs_record_batch,
                     &mut eval_results,
                     *attrs_id,
+                    &eval_ctx,
                 )?;
 
                 otap_batch.set(attrs_payload_type, new_attrs)?;
@@ -1516,6 +1509,7 @@ impl PipelineStage for AssignPipelineStage {
                         eval_result,
                         metrics_dp_rb,
                         &otap_batch,
+                        &eval_ctx,
                     )?);
                 }
 
@@ -1529,6 +1523,7 @@ impl PipelineStage for AssignPipelineStage {
                     Cow::Borrowed(attrs_record_batch),
                     &mut eval_results,
                     *attrs_id,
+                    &eval_ctx,
                 )?;
                 otap_batch.set(attrs_payload_type, new_attrs)?;
                 continue;
@@ -1595,8 +1590,8 @@ impl PipelineStage for AssignPipelineStage {
             }
             ColumnAccessor::Attributes(AttributesIdentifier::NonRecord(_), _)
             | ColumnAccessor::NestedAttribute(AttributesIdentifier::NonRecord(_), _, _) => true,
-            ColumnAccessor::Attributes(AttributesIdentifier::Record(_), _)
-            | ColumnAccessor::NestedAttribute(AttributesIdentifier::Record(_), _, _) => false,
+            ColumnAccessor::Attributes(AttributesIdentifier::Record, _)
+            | ColumnAccessor::NestedAttribute(AttributesIdentifier::Record, _, _) => false,
         });
 
         if requires_reindex {
@@ -1617,7 +1612,7 @@ impl PipelineStage for AssignPipelineStage {
         // to ensure the IDs that are assigned are not duplicated across branches. That is why we
         // add this extension.
         if let ColumnAccessor::Attributes(attrs_id, _) = &self.dest_columns[0]
-            && matches!(attrs_id, AttributesIdentifier::Record(_))
+            && matches!(attrs_id, AttributesIdentifier::Record)
             && exec_state.get_extension::<NextIdTracker>().is_none()
         {
             let next_id_tracker = NextIdTracker::try_new(otap_batch)?;
@@ -1647,6 +1642,7 @@ fn align_non_record_attrs_to_data_point(
     eval_result: Option<ScopedValue>,
     data_points_rb: &RecordBatch,
     otap_batch: &OtapArrowRecords,
+    eval_ctx: &EvalContext<'_>,
 ) -> Result<Option<ScopedValue>> {
     let Some(sv) = eval_result else {
         return Ok(None);
@@ -1657,9 +1653,10 @@ fn align_non_record_attrs_to_data_point(
     {
         return Ok(Some(align_value_to_record(
             sv,
-            RecordScope::Child(ChildRecordKind::DataPoint),
+            Rc::new(DataScope::ChildRecord),
             data_points_rb,
             otap_batch,
+            eval_ctx,
         )?));
     }
 
@@ -2291,7 +2288,7 @@ fn validate_expr_cardinality(
     dest_query_location: Option<&QueryLocation>,
     expr: &ScopedExpr,
 ) -> Result<()> {
-    if matches!(dest_attrs_id, AttributesIdentifier::Record(_)) {
+    if matches!(dest_attrs_id, AttributesIdentifier::Record) {
         // record attributes have no 1:many relations
         return Ok(());
     }
@@ -2305,8 +2302,8 @@ fn validate_expr_cardinality(
                 // we've already determined we're not assigning to a record attribute, so the
                 // destination must be something that has a one:many relationship with root like
                 // resource or scope
-                DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_) => false,
-                DataScope::Record(RecordScope::Child(_child)) => {
+                DataScope::Record | DataScope::Parent(_) => false,
+                DataScope::ChildRecord => {
                     // If we end up here, it would mean we're trying to assign to something like
                     // a resource attribute or scope attribute from the value of some nested child
                     // record like a metric data point. The planner shouldn't be creating plans like
@@ -2397,8 +2394,8 @@ fn validate_struct_col_assign_cardinality(
             let is_valid = match scope {
                 DataScope::StaticScalar => true,
                 // root (log/span/metric level) is always lower than resource or scope
-                DataScope::Record(RecordScope::Signal) => false,
-                DataScope::Record(RecordScope::Child(_child)) => {
+                DataScope::Record => false,
+                DataScope::ChildRecord => {
                     // If we end up here, it would mean we're trying to assign to something like
                     // a resource or scope field from the value of some nested child record like
                     // a metric data point. The planner shouldn't be creating plans like this, but
@@ -2408,7 +2405,7 @@ fn validate_struct_col_assign_cardinality(
                         query_location: dest_query_location.cloned(),
                     });
                 }
-                DataScope::RootParent(source_parent) => match dest_struct_name {
+                DataScope::Parent(source_parent) => match dest_struct_name {
                     consts::RESOURCE => {
                         matches!(source_parent, RootParentStruct::Resource)
                     }
@@ -4231,7 +4228,7 @@ mod test {
         let err = pipeline.execute(input).await.unwrap_err();
         assert!(
             err.to_string()
-                .contains("cannot assign data scope RootParent(Scope) to struct column resource"),
+                .contains("cannot assign data scope Parent(Scope) to struct column resource"),
             "unexpected error: {}",
             err
         );

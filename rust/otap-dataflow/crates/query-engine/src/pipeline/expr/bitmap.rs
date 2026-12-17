@@ -19,7 +19,7 @@ use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::error::{Error, Result};
 use crate::pipeline::expr::eval::EvalContext;
-use crate::pipeline::expr::{DataScope, JoinKind, MissingDataBehaviour, RecordScope};
+use crate::pipeline::expr::{DataScope, JoinKind, MissingDataBehaviour};
 use crate::pipeline::id_mask::IdMask;
 
 use super::eval::{eval_datafusion_expr_value, invert_id_mask, join_and_eval_value};
@@ -268,7 +268,7 @@ fn scoped_value_to_id_mask(
     })?;
 
     match &sv.scope {
-        DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_) => {
+        DataScope::Record | DataScope::Parent(_) => {
             // root-scoped: use the root batch's id column to build the IdMask
             let root_rb = otap_batch
                 .root_record_batch()
@@ -322,7 +322,7 @@ fn scoped_value_to_id_mask(
             }
         }
 
-        DataScope::Record(RecordScope::Child(_child)) => {
+        DataScope::ChildRecord => {
             // we don't yet support expression evaluation that would need to convert
             // the ID column from record batch representing a repeated child type
             // (like metric data points) into an ID bitmap.

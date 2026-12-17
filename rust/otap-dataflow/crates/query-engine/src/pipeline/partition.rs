@@ -11,6 +11,7 @@
 
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::rc::Rc;
 
 use arrow::array::{
     AnyDictionaryArray, Array, ArrayRef, ArrowNativeTypeOp, AsArray, BooleanArray, StructArray,
@@ -34,7 +35,7 @@ use crate::error::{Error, Result};
 use crate::pipeline::Pipeline;
 use crate::pipeline::expr::eval::{EvalContext, align_value_to_record};
 use crate::pipeline::expr::planner::ExprPlanner;
-use crate::pipeline::expr::{RecordScope, ScopedExpr};
+use crate::pipeline::expr::{DataScope, ScopedExpr};
 use crate::pipeline::planner::{RecordType, SignalContext};
 use crate::pipeline::project::anyval::is_any_value_data_type;
 use crate::pipeline::state::ExecutionState;
@@ -396,7 +397,13 @@ fn partition(
     let eval_result = match expr.execute_as_value(&otap_batch, eval_ctx)? {
         Some(result) => {
             // align value to root so we can calculate partitions for the root record batch
-            align_value_to_record(result, RecordScope::Signal, root_rb, &otap_batch)?
+            align_value_to_record(
+                result,
+                Rc::new(DataScope::Record),
+                root_rb,
+                &otap_batch,
+                eval_ctx,
+            )?
         }
         None => {
             // the result evaluated to `null` for all rows, which means there is only one

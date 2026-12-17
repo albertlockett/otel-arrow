@@ -35,7 +35,7 @@ use crate::pipeline::attributes::AttributeTransformPipelineStage;
 use crate::pipeline::conditional::{ConditionalPipelineStage, ConditionalPipelineStageBranch};
 use crate::pipeline::expr::planner::ExprPlanner;
 use crate::pipeline::expr::types::MetricDataPointType;
-use crate::pipeline::expr::{ChildRecordKind, DataScope, RecordScope, ScopedExpr};
+use crate::pipeline::expr::{DataScope, ScopedExpr};
 use crate::pipeline::filter::FilterPipelineStage;
 use crate::pipeline::fork::{ForkPipelineStage, ForkPipelineStageBranch};
 use crate::pipeline::routing::RouteToPipelineStage;
@@ -174,9 +174,8 @@ impl From<&MetricTypeContext> for DataPointContext {
 /// Carries context about which signal types or data point types are valid, enabling
 /// field validation during planning.
 ///
-/// Note: this is distinct from `RecordScope` which is a runtime concept that identify which
-/// batch an expression is evaluated against. `RecordType` is a planning concept that carries
-/// validation context.
+/// Note: `RecordType` is a planning concept that carries validation context about which signal
+/// types or data point types are valid. It is not used at runtime for batch resolution.
 #[derive(Clone, Debug)]
 pub enum RecordType {
     /// Logs, Metrics, Traces -- with context about which signal types are valid
@@ -628,7 +627,7 @@ impl<'a> PipelinePlanner<'a> {
                     let rename = (src_key, dest_key);
 
                     match src_attrs_id {
-                        AttributesIdentifier::Record(_) => record_attr_renames.push(rename),
+                        AttributesIdentifier::Record => record_attr_renames.push(rename),
                         AttributesIdentifier::NonRecord(payload_type) => match payload_type {
                             ArrowPayloadType::ResourceAttrs => resource_attrs_renames.push(rename),
                             ArrowPayloadType::ScopeAttrs => scope_attrs_renames.push(rename),
@@ -653,24 +652,9 @@ impl<'a> PipelinePlanner<'a> {
 
         let mut pipeline_stages: Vec<Box<dyn PipelineStage>> = vec![];
 
-        let record_scope =
-            match self.record_type {
-                RecordType::Signal(_) => RecordScope::Signal,
-                RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
-                RecordType::Attributes => return Err(Error::InvalidPipelineError {
-                    cause:
-                        "rename operation not supported on nested pipeline applied to attributes"
-                            .into(),
-                    query_location: Some(rename_map_keys_expr.get_query_location().clone()),
-                }),
-            };
-
         // build up a pipeline stage for each type set of attributes in the expression
         for (renames, attrs_id) in [
-            (
-                record_attr_renames,
-                AttributesIdentifier::Record(record_scope),
-            ),
+            (record_attr_renames, AttributesIdentifier::Record),
             (
                 scope_attrs_renames,
                 AttributesIdentifier::NonRecord(ArrowPayloadType::ScopeAttrs),
@@ -715,7 +699,7 @@ impl<'a> PipelinePlanner<'a> {
                                 // currently the only kind of remove operation we support is on attributes
                                 ColumnAccessor::Attributes(attrs_ident, attrs_key) => {
                                     match attrs_ident {
-                                        AttributesIdentifier::Record(_) => {
+                                        AttributesIdentifier::Record => {
                                             record_attr_deletes.push(attrs_key)
                                         }
                                         AttributesIdentifier::NonRecord(payload_type) => {
@@ -769,23 +753,9 @@ impl<'a> PipelinePlanner<'a> {
 
         let mut pipeline_stages: Vec<Box<dyn PipelineStage>> = vec![];
 
-        let record_scope = match self.record_type {
-            RecordType::Signal(_) => RecordScope::Signal,
-            RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
-            RecordType::Attributes => return Err(Error::InvalidPipelineError {
-                cause:
-                    "remove attributes operation not supported on nested pipeline applied to attributes"
-                        .into(),
-                query_location: Some(reduce_map_expr.get_query_location().clone()),
-            }),
-        };
-
         // build up a pipeline stage for each type set of attributes in the expression
         for (deletes, attrs_id) in [
-            (
-                record_attr_deletes,
-                AttributesIdentifier::Record(record_scope),
-            ),
+            (record_attr_deletes, AttributesIdentifier::Record),
             (
                 scope_attrs_deletes,
                 AttributesIdentifier::NonRecord(ArrowPayloadType::ScopeAttrs),
@@ -961,7 +931,7 @@ impl<'a> PipelinePlanner<'a> {
                         true
                     }
                     DataScope::StaticScalar => false,
-                    DataScope::Record(_) | DataScope::RootParent(_) => {
+                    DataScope::Record | DataScope::Parent(_) | DataScope::ChildRecord => {
                         // walk the DataFusion Expr tree looking for column references
                         if let LeafEval::DatafusionExpr { logical_expr, .. } = eval {
                             let mut found = false;
@@ -1077,25 +1047,12 @@ impl<'a> PipelinePlanner<'a> {
                         inner_pipeline_data_exprs.push(data_expr);
                     }
 
-                    let record_scope = match &self.record_type {
-                        RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
-                        RecordType::Signal(_) => RecordScope::Signal,
-                        RecordType::Attributes => {
-                            return Err(Error::InvalidPipelineError {
-                                cause: "Cannot apply nested pipelines to field of attributes"
-                                    .into(),
-                                query_location: Some(set_expr.get_query_location().clone()),
-                            });
+                    let apply_source = source_expr_to_apply_source(dest).ok_or_else(|| {
+                        Error::InvalidPipelineError {
+                            cause: format!("Invalid source for apply pipeline {:?}", dest,),
+                            query_location: Some(dest.get_query_location().clone()),
                         }
-                    };
-
-                    let apply_source =
-                        source_expr_to_apply_source(dest, record_scope).ok_or_else(|| {
-                            Error::InvalidPipelineError {
-                                cause: format!("Invalid source for apply pipeline {:?}", dest,),
-                                query_location: Some(dest.get_query_location().clone()),
-                            }
-                        })?;
+                    })?;
 
                     let nested_pipeline_record_type = match apply_source {
                         ApplySource::Attributes(_) => RecordType::Attributes,
@@ -1214,19 +1171,16 @@ impl<'a> PipelinePlanner<'a> {
 /// derives the source for which to apply some nested pipeline from the expression that identifies
 /// the source. E.g. in an operator invocation like `apply <source> { ... }`, supported may be
 /// some attributes or metric data points.
-fn source_expr_to_apply_source(
-    source_expr: &SourceScalarExpression,
-    record_scope: RecordScope,
-) -> Option<ApplySource> {
+fn source_expr_to_apply_source(source_expr: &SourceScalarExpression) -> Option<ApplySource> {
     let values_accessor = source_expr.get_value_accessor();
     let selectors = values_accessor.get_selectors();
     match selectors.len() {
         1 => match &selectors[0] {
             ScalarExpression::Static(StaticScalarExpression::String(column)) => {
                 match column.get_value() {
-                    ATTRIBUTES_FIELD_NAME => Some(ApplySource::Attributes(
-                        AttributesIdentifier::Record(record_scope),
-                    )),
+                    ATTRIBUTES_FIELD_NAME => {
+                        Some(ApplySource::Attributes(AttributesIdentifier::Record))
+                    }
                     DATA_POINTS_FIELD_NAME => {
                         // TODO - if record_scope isn't Signal, this would be invalid
                         Some(ApplySource::DataPoints)
@@ -1444,23 +1398,7 @@ impl ColumnAccessor {
                 let column_name = column.get_value();
                 match column_name {
                     ATTRIBUTES_FIELD_NAME => {
-                        let record_scope = match record_type {
-                            RecordType::Signal(_) => RecordScope::Signal,
-                            RecordType::DataPoint(_) => {
-                                RecordScope::Child(ChildRecordKind::DataPoint)
-                            }
-                            RecordType::Attributes => {
-                                return Err(Error::InvalidPipelineError {
-                                    cause: format!("{column_name} is not a field on attributes"),
-                                    query_location: Some(selectors[0].get_query_location().clone()),
-                                });
-                            }
-                        };
-
-                        Self::try_from_attrs_key(
-                            AttributesIdentifier::Record(record_scope),
-                            &selectors[1..],
-                        )
+                        Self::try_from_attrs_key(AttributesIdentifier::Record, &selectors[1..])
                     }
                     RESOURCES_FIELD_NAME => Self::try_from_struct_field(
                         consts::RESOURCE,
@@ -1500,9 +1438,9 @@ impl ColumnAccessor {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(variant_size_differences)]
 pub enum AttributesIdentifier {
-    /// Attributes for the record type in the expression E.g. LogAttrs for a batch of log records,
-    /// or attributes of metric data points
-    Record(RecordScope),
+    /// Attributes for the signal-level record batch (e.g., LogAttrs for a batch of log records).
+    /// The actual payload type is resolved from the signal type at runtime.
+    Record,
 
     /// Attributes for something that isn't the root record type, identified by the specific
     /// payload type. E.g. ScopeAttrs, ResourceAttrs,

@@ -1,12 +1,12 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::pipeline::expr::eval::{EvalContext, align_value_to_record};
 use crate::pipeline::expr::types::MetricDataPointType;
-use crate::pipeline::expr::{ChildRecordKind, RecordScope};
 use crate::pipeline::expr::{DataScope, ScopedExpr, ScopedValue, eval::resolve_attrs_payload_type};
 use crate::pipeline::planner::{AttributesIdentifier, RecordType};
 use crate::pipeline::state::ExecutionState;
@@ -81,8 +81,8 @@ impl PipelineStage for FilterPipelineStage {
             }
             Some(scoped_value) => {
                 // if not root-scoped, align to root
-                if scoped_value.scope != DataScope::Record(RecordScope::Signal)
-                    && !(matches!(scoped_value.scope, DataScope::RootParent(_)))
+                if scoped_value.scope != DataScope::Record
+                    && !(matches!(scoped_value.scope, DataScope::Parent(_)))
                     && scoped_value.scope != DataScope::StaticScalar
                 {
                     align_selection_to_root(Some(scoped_value), &otap_batch, &eval_context)?
@@ -114,7 +114,6 @@ impl PipelineStage for FilterPipelineStage {
         _task_context: Arc<TaskContext>,
         exec_state: &mut ExecutionState,
     ) -> Result<OtapArrowRecords> {
-
         let eval_ctx = EvalContext::new_for_attributes(attrs_id, session_context, exec_state);
         let attrs_payload_type = eval_ctx.payload_type(&otap_batch);
         let Some(attrs_record_batch) = otap_batch.get(attrs_payload_type) else {
@@ -141,7 +140,8 @@ impl PipelineStage for FilterPipelineStage {
         // TODO - do we need to line the thing up with the record? (don't think so), if so
         // we should make it so we don't
 
-        let selection_vec = scoped_value_to_boolean_array(result.values, attrs_record_batch.num_rows())?;
+        let selection_vec =
+            scoped_value_to_boolean_array(result.values, attrs_record_batch.num_rows())?;
         let new_batch = filter_record_batch(&attrs_record_batch, &selection_vec)?;
 
         if new_batch.num_rows() > 0 {
@@ -219,13 +219,17 @@ impl FilterPipelineStage {
         metric_data_point_type: &MetricDataPointType,
         otap_batch: &mut OtapArrowRecords,
     ) -> Result<()> {
+        let session_ctx = Default::default();
+        let mut exec_state = Default::default();
+        let eval_ctx = EvalContext::new_for_metrics_data_points(
+            *metric_data_point_type,
+            &session_ctx,
+            &mut exec_state,
+        );
         // if necessary, align the result of the predicate eval to the row order of the data point
         // record batch
         if matches!(predicate_eval_value.values, ColumnarValue::Array(_)) {
-            let is_aligned = matches!(
-                predicate_eval_value.scope,
-                DataScope::Record(RecordScope::Child(ChildRecordKind::DataPoint)),
-            );
+            let is_aligned = matches!(predicate_eval_value.scope, DataScope::ChildRecord,);
             if !is_aligned {
                 let Some(metrics_dp_record_batch) =
                     otap_batch.get(metric_data_point_type.payload_type())
@@ -244,16 +248,18 @@ impl FilterPipelineStage {
                 {
                     predicate_eval_value = align_value_to_record(
                         predicate_eval_value,
-                        RecordScope::Signal,
+                        Rc::new(DataScope::Record),
                         root_rb,
                         otap_batch,
+                        &eval_ctx,
                     )?;
                 }
                 predicate_eval_value = align_value_to_record(
                     predicate_eval_value,
-                    RecordScope::Child(ChildRecordKind::DataPoint),
+                    Rc::new(DataScope::ChildRecord),
                     metrics_dp_record_batch,
                     otap_batch,
+                    &eval_ctx,
                 )?;
             }
         }
@@ -370,7 +376,7 @@ pub(crate) fn align_selection_to_root(
     match result {
         None => Ok(BooleanArray::new(BooleanBuffer::new_unset(num_rows), None)),
         Some(scoped_value) => {
-            let aligned = if !matches!(scoped_value.scope, DataScope::Record(RecordScope::Signal))
+            let aligned = if !matches!(scoped_value.scope, DataScope::Record)
                 && scoped_value.scope != DataScope::StaticScalar
             {
                 // copy out the attrs_id before moving value, since AttributesIdentifier is Copy
@@ -452,7 +458,7 @@ fn align_selection_vec_from_attrs(
             // no ID column means no attributes exist -- return all-null for the root
             return Ok(ScopedValue::new(
                 null_columnar_value_for_rows(&value.values, num_rows)?,
-                DataScope::Record(RecordScope::Signal),
+                DataScope::Record,
                 root_rb,
             ));
         }
@@ -482,7 +488,7 @@ fn align_selection_vec_from_attrs(
             let all_false = BooleanArray::new(BooleanBuffer::new_unset(num_rows), None);
             return Ok(ScopedValue::new(
                 ColumnarValue::Array(Arc::new(all_false)),
-                DataScope::Record(RecordScope::Signal),
+                DataScope::Record,
                 root_rb,
             ));
         }
@@ -534,7 +540,7 @@ fn align_selection_vec_from_attrs(
 
         return Ok(ScopedValue::new(
             ColumnarValue::Array(aligned_values),
-            DataScope::Record(RecordScope::Signal),
+            DataScope::Record,
             root_rb,
         ));
     }
@@ -565,7 +571,7 @@ fn align_selection_vec_from_attrs(
 
     Ok(ScopedValue::new(
         ColumnarValue::Array(aligned_values),
-        DataScope::Record(RecordScope::Signal),
+        DataScope::Record,
         root_rb,
     ))
 }

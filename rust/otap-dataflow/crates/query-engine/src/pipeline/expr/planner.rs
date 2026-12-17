@@ -42,8 +42,8 @@ use crate::pipeline::expr::types::{
     nested_struct_field_type, root_field_type,
 };
 use crate::pipeline::expr::{
-    ChildRecordKind, DataScope, JoinKind, LeafEval, MissingDataBehaviour, RecordScope,
-    RootParentStruct, ScopedExpr, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+    DataScope, JoinKind, LeafEval, MissingDataBehaviour, RootParentStruct, ScopedExpr,
+    ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
 use crate::pipeline::functions::compare::CompareFunc;
 use crate::pipeline::functions::expr_fn::contains;
@@ -88,20 +88,6 @@ impl<'a> ExprPlanner<'a> {
             attr_key_case_sensitive,
             record_type,
             node_bindings,
-        }
-    }
-
-    /// Return the scope of the record for which the expression is being planned.
-    ///
-    /// e.g. if this expression is being planned to evaluate on logs, metrics, spans
-    /// this should return Root. If it is being planned to evaluate on data points, it
-    /// should return the record scope identifying this data.
-    fn record_scope(&self) -> RecordScope {
-        match &self.record_type {
-            RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
-            // In attributes mode the attributes batch IS the "root" for evaluation,
-            // so we use Signal scope -- same as the top-level signal case.
-            _ => RecordScope::Signal,
         }
     }
 
@@ -154,7 +140,7 @@ impl<'a> ExprPlanner<'a> {
                         }?;
                         Ok(PlannedOp {
                             expr: ScopedExpr::Eval {
-                                scope: DataScope::Record(self.record_scope()),
+                                scope: DataScope::Record,
                                 eval: LeafEval::new_df_expr(col(column_name), false)?,
                             },
                             expr_type: field_type,
@@ -172,9 +158,9 @@ impl<'a> ExprPlanner<'a> {
                                 ),
                             })?;
                         let data_scope = match column_name {
-                            consts::RESOURCE => DataScope::RootParent(RootParentStruct::Resource),
-                            consts::SCOPE => DataScope::RootParent(RootParentStruct::Scope),
-                            _ => DataScope::Record(self.record_scope()),
+                            consts::RESOURCE => DataScope::Parent(RootParentStruct::Resource),
+                            consts::SCOPE => DataScope::Parent(RootParentStruct::Scope),
+                            _ => DataScope::Record,
                         };
                         Ok(PlannedOp {
                             expr: ScopedExpr::Eval {
@@ -729,7 +715,7 @@ impl<'a> ExprPlanner<'a> {
 
         Ok(PlannedOp {
             expr: ScopedExpr::Eval {
-                scope: DataScope::Record(RecordScope::Signal),
+                scope: DataScope::Record,
                 eval: LeafEval::BatchEval(batch_eval),
             },
             expr_type: batch_eval_func_def.logical_type().clone(),
@@ -1108,13 +1094,13 @@ impl<'a> ExprPlanner<'a> {
                             col(col_name).is_null()
                         };
                         Ok(Some(ScopedExpr::Eval {
-                            scope: DataScope::Record(self.record_scope()),
+                            scope: DataScope::Record,
                             eval: LeafEval::new_df_expr(is_null_expr, false)?,
                         }))
                     }
                     ColumnAccessor::StructCol(struct_name, field_name) => {
                         Ok(Some(ScopedExpr::Eval {
-                            scope: DataScope::Record(self.record_scope()),
+                            scope: DataScope::Record,
                             eval: LeafEval::new_df_expr(
                                 col(struct_name).field(field_name).is_null(),
                                 false,
@@ -1325,7 +1311,7 @@ impl<'a> ExprPlanner<'a> {
             .expr
             .eval_scope()
             .cloned()
-            .unwrap_or(DataScope::Record(self.record_scope()));
+            .unwrap_or(DataScope::Record);
         let haystack_expr =
             haystack
                 .expr
@@ -1417,7 +1403,7 @@ impl<'a> ExprPlanner<'a> {
                         // find such a column and the result will  be interpreted as `false` in a
                         // filtering scenario
                         return Ok(Some(ScopedExpr::Eval {
-                            scope: DataScope::Record(RecordScope::Signal),
+                            scope: DataScope::Record,
                             eval: LeafEval::new_df_expr(
                                 col(consts::METRIC_TYPE).eq(lit(metric_type as u8)),
                                 false,
@@ -1433,7 +1419,7 @@ impl<'a> ExprPlanner<'a> {
                 };
 
                 Ok(Some(ScopedExpr::Eval {
-                    scope: DataScope::Record(RecordScope::Signal),
+                    scope: DataScope::Record,
                     eval: LeafEval::BatchEval(Box::new(SignalTypePredicate::new(signal_type))),
                 }))
             }
@@ -1485,7 +1471,7 @@ impl<'a> ExprPlanner<'a> {
                         .expr
                         .eval_scope()
                         .cloned()
-                        .unwrap_or(DataScope::Record(self.record_scope()));
+                        .unwrap_or(DataScope::Record);
                     let source_expr = expr_source.expr.into_df_eval_expr().ok_or_else(|| {
                         Error::InvalidPipelineError {
                             cause: "invalid input to match".into(),
@@ -1545,7 +1531,7 @@ impl<'a> ExprPlanner<'a> {
                     .expr
                     .eval_scope()
                     .cloned()
-                    .unwrap_or(DataScope::Record(self.record_scope()));
+                    .unwrap_or(DataScope::Record);
                 let source_expr = expr_source.expr.into_df_eval_expr().ok_or_else(|| {
                     Error::InvalidPipelineError {
                         cause: "invalid input to type check".into(),
@@ -1783,7 +1769,7 @@ fn is_body_planned_op(planned: &PlannedOp) -> bool {
         && matches!(
             &planned.expr,
             ScopedExpr::Eval {
-                scope: DataScope::Record(RecordScope::Signal),
+                scope: DataScope::Record,
                 eval: LeafEval::DatafusionExpr { logical_expr: Expr::Column(c), .. },
             } if c.name() == crate::consts::BODY_FIELD_NAME
         )
@@ -2000,7 +1986,7 @@ mod test {
         assert!(matches!(
             planned.expr,
             ScopedExpr::Eval {
-                scope: DataScope::Record(RecordScope::Signal),
+                scope: DataScope::Record,
                 ..
             }
         ));
@@ -2013,7 +1999,7 @@ mod test {
         let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
         let mut op = planned.expr;
         let result = op.execute_as_value(&otap, &eval_ctx).unwrap().unwrap();
-        assert_eq!(result.scope, DataScope::Record(RecordScope::Signal));
+        assert_eq!(result.scope, DataScope::Record);
 
         // should have 3 string values
         match &result.values {
@@ -2031,11 +2017,7 @@ mod test {
         assert!(matches!(
             planned.expr,
             ScopedExpr::Eval {
-                scope: DataScope::Attribute(
-                    AttributesIdentifier::Record(RecordScope::Signal),
-                    _,
-                    _
-                ),
+                scope: DataScope::Attribute(AttributesIdentifier::Record, _, _),
                 ..
             }
         ));
@@ -2050,7 +2032,7 @@ mod test {
         let result = op.execute_as_value(&otap, &eval_ctx).unwrap().unwrap();
         assert!(matches!(
             result.scope,
-            DataScope::Attribute(AttributesIdentifier::Record(RecordScope::Signal), _, _)
+            DataScope::Attribute(AttributesIdentifier::Record, _, _)
         ));
         // 3 attribute rows (one per log record, each has key "x")
         match &result.values {
@@ -2107,7 +2089,7 @@ mod test {
         assert!(matches!(
             planned.expr,
             ScopedExpr::Eval {
-                scope: DataScope::Record(RecordScope::Signal),
+                scope: DataScope::Record,
                 ..
             }
         ));
@@ -2170,7 +2152,7 @@ mod test {
         assert!(matches!(
             op,
             ScopedExpr::Eval {
-                scope: DataScope::Record(RecordScope::Signal),
+                scope: DataScope::Record,
                 ..
             }
         ));
@@ -2370,7 +2352,7 @@ mod test {
         assert!(matches!(
             op,
             ScopedExpr::Eval {
-                scope: DataScope::AttributesAll(AttributesIdentifier::Record(RecordScope::Signal)),
+                scope: DataScope::AttributesAll(AttributesIdentifier::Record),
                 ..
             }
         ));
@@ -2410,7 +2392,7 @@ mod test {
         assert!(matches!(
             op,
             ScopedExpr::Eval {
-                scope: DataScope::AttributesAll(AttributesIdentifier::Record(RecordScope::Signal)),
+                scope: DataScope::AttributesAll(AttributesIdentifier::Record),
                 ..
             }
         ));
@@ -2469,7 +2451,7 @@ mod test {
         assert!(matches!(
             op,
             ScopedExpr::Eval {
-                scope: DataScope::AttributesAll(AttributesIdentifier::Record(RecordScope::Signal)),
+                scope: DataScope::AttributesAll(AttributesIdentifier::Record),
                 ..
             }
         ));

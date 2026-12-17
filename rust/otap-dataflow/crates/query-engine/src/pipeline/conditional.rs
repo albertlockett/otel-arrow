@@ -4,6 +4,7 @@
 //! This module contains implementation of a pipeline stage that can optionally apply pipeline
 //! stages to rows that match some predicate conditions.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use arrow::array::{BooleanArray, BooleanBuilder, RecordBatch, UInt16Array};
@@ -31,7 +32,7 @@ use crate::pipeline::concat::{
 };
 use crate::pipeline::expr::eval::{EvalContext, align_attrs_to_record, align_value_to_record};
 use crate::pipeline::expr::types::MetricDataPointType;
-use crate::pipeline::expr::{ChildRecordKind, DataScope, RecordScope, ScopedExpr};
+use crate::pipeline::expr::{DataScope, ScopedExpr};
 use crate::pipeline::filter::data_points::{
     filter_metric_data_points, remove_all_metric_data_points,
 };
@@ -280,10 +281,8 @@ impl PipelineStage for ConditionalPipelineStage {
             let predicate_selection_vec = match predicate_result {
                 None => BooleanArray::new(BooleanBuffer::new_unset(root_batch.num_rows()), None),
                 Some(scoped_value) => {
-                    if !(matches!(
-                        scoped_value.scope,
-                        DataScope::Record(_) | DataScope::RootParent(_)
-                    )) && scoped_value.scope != DataScope::StaticScalar
+                    if !(matches!(scoped_value.scope, DataScope::Record | DataScope::Parent(_)))
+                        && scoped_value.scope != DataScope::StaticScalar
                     {
                         align_selection_to_root(Some(scoped_value), &otap_batch, &eval_ctx)?
                     } else {
@@ -623,18 +622,18 @@ impl PipelineStage for ConditionalPipelineStage {
                                 )?
                             }
 
-                            DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_) => {
+                            DataScope::Record | DataScope::Parent(_) => {
                                 if let Some(dp_rb) = otap_batch.get(dp_type.payload_type()) {
                                     scoped_value = align_value_to_record(
                                         scoped_value,
-                                        RecordScope::Child(ChildRecordKind::DataPoint),
+                                        Rc::new(DataScope::ChildRecord),
                                         dp_rb,
                                         &otap_batch,
+                                        &eval_ctx,
                                     )?
                                 }
                             }
-                            DataScope::Record(RecordScope::Child(ChildRecordKind::DataPoint))
-                            | DataScope::StaticScalar => {
+                            DataScope::ChildRecord | DataScope::StaticScalar => {
                                 // no alignment needed
                             }
                         };

@@ -74,27 +74,8 @@ pub(crate) fn arg_column_name(index: usize) -> String {
     format!("arg_{index}")
 }
 
-/// Identifies the scope of data when an expression is evaluating on an element of the stream of
-/// the records.
+/// Identifies which root-level parent struct column a [`DataScope::Parent`] belongs to.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum RecordScope {
-    /// The Root OTAP [`RecordBatch`] (Log, Metric, Span)
-    Signal,
-
-    /// Some child [`RecordBatch`] representing a nested, repeated field.
-    Child(ChildRecordKind),
-}
-
-/// Used to identify the non-signal (non-root) [`RecordBatch`] which was the source of data for
-/// some expression evaluation when it has record scope.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ChildRecordKind {
-    /// The scope of the record data is a record batch containing metric data points.
-    DataPoint,
-}
-
-/// Identifies which root-level parent struct column a [`DataScope::RootParent`] belongs to.
-#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RootParentStruct {
     Resource,
     Scope,
@@ -109,7 +90,10 @@ pub(crate) enum RootParentStruct {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DataScope {
     /// Main telemetry batch (e.g., Logs with columns like severity_number, severity_text)
-    Record(RecordScope),
+    ///
+    /// The actual record batch is resolved by the evaluation context at runtime
+    /// (root batch for signals, data-point batch for metric data points).
+    Record,
 
     /// Attribute batch identified by [`AttributesIdentifier`] and filtered by some key.
     /// For example, (AttributesIdentifier::Root, "http.method", []) may refer to log attributes
@@ -143,7 +127,11 @@ pub(crate) enum DataScope {
     /// A field read from a resource or scope struct column in the root record batch (e.g.,
     /// resource.schema_url or scope.name). Physically the data lives in the root batch in
     /// a struct column and the struct records the hierarchy level for cardinality validation.
-    RootParent(RootParentStruct),
+    Parent(RootParentStruct),
+
+    /// A child record batch (e.g., metric data points). The actual batch is resolved
+    /// by the evaluation context at runtime via `data_point_type`.
+    ChildRecord,
 }
 
 impl DataScope {
@@ -161,14 +149,10 @@ impl DataScope {
         }
 
         match (self, other) {
-            (
-                Self::Record(RecordScope::Signal) | Self::RootParent(_),
-                Self::Record(RecordScope::Signal) | Self::RootParent(_),
-            ) => true,
-            (
-                Self::Record(RecordScope::Child(self_child)),
-                Self::Record(RecordScope::Child(other_child)),
-            ) => self_child == other_child,
+            (Self::Record, Self::Record)
+            | (Self::Parent(_), Self::Parent(_))
+            | (Self::Record, Self::Parent(_))
+            | (Self::Parent(_), Self::Record) => true,
             _ => self == other,
         }
     }
@@ -190,16 +174,11 @@ impl DataScope {
 
     pub fn from_record_column(column: &ColumnAccessor, record_type: &RecordType) -> Self {
         match column {
-            ColumnAccessor::ColumnName(_) => match record_type {
-                RecordType::DataPoint(_) => {
-                    Self::Record(RecordScope::Child(ChildRecordKind::DataPoint))
-                }
-                _ => Self::Record(RecordScope::Signal),
-            },
+            ColumnAccessor::ColumnName(_) => Self::Record,
             ColumnAccessor::StructCol(struct_name, _) => match *struct_name {
-                consts::RESOURCE => Self::RootParent(RootParentStruct::Resource),
-                consts::SCOPE => Self::RootParent(RootParentStruct::Scope),
-                _ => Self::Record(RecordScope::Signal),
+                consts::RESOURCE => Self::Parent(RootParentStruct::Resource),
+                consts::SCOPE => Self::Parent(RootParentStruct::Scope),
+                _ => Self::Record,
             },
             ColumnAccessor::Attributes(attrs_id, attrs_key) => {
                 Self::Attribute(*attrs_id, attrs_key.clone(), Vec::new())
@@ -253,7 +232,7 @@ impl ShortCircuitStrategy {
                 // short circuiting, hence why the "or"/all-true short-circuit strategy can't apply
                 matches!(
                     data_scope,
-                    DataScope::Record(_) | DataScope::RootParent(_) | DataScope::StaticScalar
+                    DataScope::Record | DataScope::Parent(_) | DataScope::StaticScalar
                 ) && Self::is_all_true(values)
             }
         }
@@ -572,8 +551,8 @@ mod test {
     use crate::pipeline::expr::batch::SignalTypePredicate;
     use crate::pipeline::expr::eval::EvalContext;
     use crate::pipeline::expr::{
-        ChildRecordKind, DataScope, JoinKind, LeafEval, MissingDataBehaviour, RecordScope,
-        ScopedExpr, ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+        DataScope, JoinKind, LeafEval, MissingDataBehaviour, ScopedExpr, ScopedValue,
+        ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
     };
     use crate::pipeline::functions::test::always_panic;
     use crate::pipeline::id_mask::IdMask;
@@ -583,7 +562,7 @@ mod test {
     /// Helper: create an `Eval(DatafusionExpr)` node for a root-scoped expression.
     fn root_eval(expr: Expr) -> ScopedExpr {
         ScopedExpr::Eval {
-            scope: DataScope::Record(RecordScope::Signal),
+            scope: DataScope::Record,
             eval: LeafEval::new_df_expr(expr, false).unwrap(),
         }
     }
@@ -612,7 +591,7 @@ mod test {
     /// Helper: create a `Eval(BatchPredicate)` node for a signal type check.
     fn signal_type_eval(signal_type: SignalType) -> ScopedExpr {
         ScopedExpr::Eval {
-            scope: DataScope::Record(RecordScope::Signal),
+            scope: DataScope::Record,
             eval: LeafEval::BatchEval(Box::new(SignalTypePredicate::new(signal_type))),
         }
     }
@@ -686,7 +665,7 @@ mod test {
             .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
             .unwrap()
             .unwrap();
-        assert_eq!(result.scope, DataScope::Record(RecordScope::Signal));
+        assert_eq!(result.scope, DataScope::Record);
 
         let bool_arr = as_bool_arr(&result);
         // severity_numbers are [13, 17, 13], so only index 1 passes
@@ -729,17 +708,13 @@ mod test {
         let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
 
         // attributes["code.namespace"] (returns the AnyValue struct as value column)
-        let mut op = attrs_eval(
-            AttributesIdentifier::Record(RecordScope::Signal),
-            "code.namespace",
-            col("value"),
-        );
+        let mut op = attrs_eval(AttributesIdentifier::Record, "code.namespace", col("value"));
 
         let result = op.execute_as_value(&otap, &eval_ctx).unwrap().unwrap();
         assert_eq!(
             result.scope,
             DataScope::Attribute(
-                AttributesIdentifier::Record(RecordScope::Signal),
+                AttributesIdentifier::Record,
                 "code.namespace".to_string(),
                 Vec::new()
             )
@@ -820,7 +795,7 @@ mod test {
 
         // Left child: severity_number cast to Int64
         let left_child = ScopedExpr::Eval {
-            scope: DataScope::Record(RecordScope::Signal),
+            scope: DataScope::Record,
             eval: LeafEval::new_df_expr(
                 cast(
                     col(consts::SEVERITY_NUMBER),
@@ -833,7 +808,7 @@ mod test {
 
         // Right child: the int sub-column of the attributes value (already Int64)
         let right_child = attrs_eval_dict_downcast(
-            AttributesIdentifier::Record(RecordScope::Signal),
+            AttributesIdentifier::Record,
             "code.line.number",
             col(VALUE_COLUMN_NAME),
         );
@@ -882,7 +857,7 @@ mod test {
 
         let left = root_eval(col(consts::SEVERITY_TEXT).eq(lit("WARN")));
         let right = attrs_eval_dict_downcast(
-            AttributesIdentifier::Record(RecordScope::Signal),
+            AttributesIdentifier::Record,
             "code.namespace",
             col(VALUE_COLUMN_NAME).eq(lit("main")),
         );
@@ -905,14 +880,14 @@ mod test {
         let mut op2 = ScopedExpr::BitmapAnd(
             Box::new(root_eval(col(consts::SEVERITY_TEXT).eq(lit("WARN")))),
             Box::new(attrs_eval_dict_downcast(
-                AttributesIdentifier::Record(RecordScope::Signal),
+                AttributesIdentifier::Record,
                 "code.namespace",
                 col(VALUE_COLUMN_NAME).eq(lit("main")),
             )),
         );
 
         let result = op2.execute_as_value(&otap, &eval_ctx).unwrap().unwrap();
-        assert_eq!(result.scope, DataScope::Record(RecordScope::Signal));
+        assert_eq!(result.scope, DataScope::Record);
         let bool_arr = as_bool_arr(&result);
         assert_eq!(bool_arr.len(), 3);
         assert!(bool_arr.value(0));
@@ -935,7 +910,7 @@ mod test {
         // OR result: should be rows 0 and 2
 
         let left = attrs_eval(
-            AttributesIdentifier::Record(RecordScope::Signal),
+            AttributesIdentifier::Record,
             "nonexistent",
             col(VALUE_COLUMN_NAME).eq(lit("x")),
         );
@@ -1016,12 +991,12 @@ mod test {
         // Note: attribute str values are dictionary-encoded, so we need dict downcast.
         // Attribute int values are stored in the "int" column (Int64).
         let attr_namespace = attrs_eval_dict_downcast(
-            AttributesIdentifier::Record(RecordScope::Signal),
+            AttributesIdentifier::Record,
             "code.namespace",
             col(VALUE_COLUMN_NAME).eq(lit("main")),
         );
         let attr_line = attrs_eval_dict_downcast(
-            AttributesIdentifier::Record(RecordScope::Signal),
+            AttributesIdentifier::Record,
             "code.line.number",
             col(VALUE_COLUMN_NAME).eq(lit(42i64)),
         );
@@ -1059,7 +1034,7 @@ mod test {
 
         // Right child: attributes["code.namespace"] == "main"
         let right_child = attrs_eval_dict_downcast(
-            AttributesIdentifier::Record(RecordScope::Signal),
+            AttributesIdentifier::Record,
             "code.namespace",
             // will panic if actually evaluated
             always_panic().call(vec![col(VALUE_COLUMN_NAME)]),
@@ -1102,7 +1077,7 @@ mod test {
 
         // Right child: attributes["code.namespace"] == "main"
         let right_child = attrs_eval_dict_downcast(
-            AttributesIdentifier::Record(RecordScope::Signal),
+            AttributesIdentifier::Record,
             "code.namespace",
             // will panic if actually evaluated
             always_panic().call(vec![col(VALUE_COLUMN_NAME)]),
@@ -1142,7 +1117,7 @@ mod test {
 
         // Right child: attributes["code.namespace"] == "main" -> rows 0,2 true, row 1 false
         let right_child = attrs_eval_dict_downcast(
-            AttributesIdentifier::Record(RecordScope::Signal),
+            AttributesIdentifier::Record,
             "code.namespace",
             col(VALUE_COLUMN_NAME).eq(lit("main")),
         );
@@ -1183,7 +1158,7 @@ mod test {
 
         // something scoped to attributes that will pass for all rows having the attribute
         let left_child = attrs_eval(
-            AttributesIdentifier::Record(RecordScope::Signal),
+            AttributesIdentifier::Record,
             "exception.type",
             col(VALUE_COLUMN_NAME).eq(lit("java.net.IOException")),
         );
@@ -1210,7 +1185,7 @@ mod test {
     #[test]
     fn test_eval_for_data_point_with_missing_data_point_type_in_context() {
         let mut expr = ScopedExpr::Eval {
-            scope: DataScope::Record(RecordScope::Child(ChildRecordKind::DataPoint)),
+            scope: DataScope::ChildRecord,
             eval: LeafEval::new_df_expr(col(consts::FLAGS), false).unwrap(),
         };
 
@@ -1225,7 +1200,7 @@ mod test {
 
         let err_msg = err.to_string();
         assert!(
-            err_msg.contains("Expr planned with source DataScope Record(Child(DataPoint)) but no data_point_type in eval context"),
+            err_msg.contains("Expr planned with source DataScope ChildRecord but no data_point_type in eval context"),
             "unexpected error message {err_msg}"
         )
     }

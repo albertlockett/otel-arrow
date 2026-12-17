@@ -28,7 +28,6 @@ use datafusion::physical_expr::{PhysicalExprRef, create_physical_expr};
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use otel_arrow_dfe_config::SignalType;
-use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 use otel_arrow_dfe_pdata::arrays::{
     ByteArrayAccessor, get_optional_array_from_struct_array_from_record_batch, get_required_array,
 };
@@ -39,15 +38,15 @@ use otel_arrow_dfe_pdata::otlp::attributes::cbor::{
 };
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::consts;
+use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 
 use crate::error::{Error, Result};
 use crate::pipeline::expr::bitmap::combine_scope;
 use crate::pipeline::expr::join::{JoinInput, join, multi_join};
 use crate::pipeline::expr::types::MetricDataPointType;
 use crate::pipeline::expr::{
-    ChildRecordKind, DataScope, JoinKind, LeafEval, MissingDataBehaviour, RecordScope,
-    SCALAR_RECORD_BATCH_INPUT, ScopedExpr, ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME,
-    arg_column_name,
+    DataScope, JoinKind, LeafEval, MissingDataBehaviour, SCALAR_RECORD_BATCH_INPUT, ScopedExpr,
+    ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
 use crate::pipeline::id_mask::IdMask;
 use crate::pipeline::planner::AttributesIdentifier;
@@ -64,7 +63,6 @@ pub(crate) struct EvalContext<'a> {
     /// as a metric data point, this will be used to determine which record batch is that which
     /// should be used.
     data_point_type: Option<MetricDataPointType>,
-
 
     /// TODO: document what this is for
     /// basically if we're operating on attributes, then this is the thing where we read the source
@@ -110,10 +108,9 @@ impl<'a> EvalContext<'a> {
             data_point_type: None,
             attribute_identifier: Some(attrs_id),
             session_context: session_ctx,
-            exec_state
+            exec_state,
         }
     }
-
 
     /// Returns the record batch whose rows are the records being evaluated, with its data
     /// scope: the data points batch when evaluating metric data points, otherwise the root
@@ -124,38 +121,28 @@ impl<'a> EvalContext<'a> {
     ) -> Option<(&'b RecordBatch, DataScope)> {
         if let Some(attrs_id) = self.attribute_identifier.as_ref() {
             return match attrs_id {
-                AttributesIdentifier::Record(record_scope) => match record_scope {
-                    RecordScope::Child(child_kind) => match child_kind {
-                        ChildRecordKind::DataPoint => {
-                            todo!()
-                        }
-                    },
-                    RecordScope::Signal => {
-                        let payload_type = match otap_batch.signal_type() {
-                            SignalType::Logs => ArrowPayloadType::LogAttrs,
-                            SignalType::Metrics => ArrowPayloadType::MetricAttrs,
-                            SignalType::Traces=> ArrowPayloadType::SpanAttrs,
-                        };
-                        otap_batch.get(payload_type).map(|rb| (
-                            rb, DataScope::AttributesAll(*attrs_id)
-                        ))
-                    }
-                },
-                AttributesIdentifier::NonRecord(payload_type) => {
-                    todo!()
+                AttributesIdentifier::Record => {
+                    let payload_type = match otap_batch.signal_type() {
+                        SignalType::Logs => ArrowPayloadType::LogAttrs,
+                        SignalType::Metrics => ArrowPayloadType::MetricAttrs,
+                        SignalType::Traces => ArrowPayloadType::SpanAttrs,
+                    };
+                    otap_batch
+                        .get(payload_type)
+                        .map(|rb| (rb, DataScope::AttributesAll(*attrs_id)))
                 }
-            }
+                AttributesIdentifier::NonRecord(payload_type) => otap_batch
+                    .get(*payload_type)
+                    .map(|rb| (rb, DataScope::AttributesAll(*attrs_id))),
+            };
         }
         match self.data_point_type.as_ref() {
-            Some(dp_type) => otap_batch.get(dp_type.payload_type()).map(|rb| {
-                (
-                    rb,
-                    DataScope::Record(RecordScope::Child(ChildRecordKind::DataPoint)),
-                )
-            }),
+            Some(_dp_type) => otap_batch
+                .get(_dp_type.payload_type())
+                .map(|rb| (rb, DataScope::ChildRecord)),
             None => otap_batch
                 .root_record_batch()
-                .map(|rb| (rb, DataScope::Record(RecordScope::Signal))),
+                .map(|rb| (rb, DataScope::Record)),
         }
     }
 
@@ -164,32 +151,53 @@ impl<'a> EvalContext<'a> {
     pub fn payload_type(&self, otap_batch: &OtapArrowRecords) -> ArrowPayloadType {
         if let Some(attrs_id) = self.attribute_identifier {
             return match attrs_id {
-                AttributesIdentifier::Record(record_scope) => match record_scope {
-                    RecordScope::Child(child_kind) => match child_kind {
-                        ChildRecordKind::DataPoint => {
-                            todo!()
-                        }
-                    }
-                    RecordScope::Signal => {
-                        return match otap_batch.signal_type() {
-                            SignalType::Logs => ArrowPayloadType::LogAttrs,
-                            SignalType::Metrics => ArrowPayloadType::MetricAttrs,
-                            SignalType::Traces=> ArrowPayloadType::SpanAttrs,
-                        };
-
-                    }
+                AttributesIdentifier::Record => match otap_batch.signal_type() {
+                    SignalType::Logs => ArrowPayloadType::LogAttrs,
+                    SignalType::Metrics => ArrowPayloadType::MetricAttrs,
+                    SignalType::Traces => ArrowPayloadType::SpanAttrs,
                 },
-                AttributesIdentifier::NonRecord(payload_type) => payload_type
-
-            }
+                AttributesIdentifier::NonRecord(payload_type) => payload_type,
+            };
         }
 
-        todo!()
+        match self.data_point_type {
+            Some(dp_type) => dp_type.payload_type(),
+            None => otap_batch.root_payload_type(),
+        }
     }
 
     /// return the data_point_type
     pub fn data_point_type(&self) -> Option<&MetricDataPointType> {
         self.data_point_type.as_ref()
+    }
+
+    /// Returns the record batch for the current evaluation scope:
+    /// - In attribute context: the attribute batch (LogAttrs/MetricAttrs/SpanAttrs)
+    /// - In data-point context: the data-point batch (Gauge/Sum/Histogram/etc.)
+    /// - Default: the root signal batch
+    pub(crate) fn current_batch<'b>(
+        &self,
+        otap_batch: &'b OtapArrowRecords,
+    ) -> Option<&'b RecordBatch> {
+        self.record_batch(otap_batch).map(|(rb, _)| rb)
+    }
+
+    /// Returns the data-point batch when in data-point context, otherwise None.
+    pub(crate) fn parent_batch<'b>(
+        &self,
+        otap_batch: &'b OtapArrowRecords,
+    ) -> Option<&'b RecordBatch> {
+        self.data_point_type
+            .as_ref()
+            .and_then(|dp_type| otap_batch.get(dp_type.payload_type()))
+    }
+
+    /// Returns the root signal batch.
+    pub(crate) fn root_batch<'b>(
+        &self,
+        otap_batch: &'b OtapArrowRecords,
+    ) -> Option<&'b RecordBatch> {
+        otap_batch.root_record_batch()
     }
 
     pub fn state(&'a self) -> &'a ExecutionState {
@@ -291,7 +299,6 @@ pub(super) fn eval_datafusion_expr_value(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> Result<Option<ScopedValue>> {
-    println!("--------- doing EVAL ---------");
     match eval {
         LeafEval::DatafusionExpr {
             logical_expr,
@@ -302,24 +309,29 @@ pub(super) fn eval_datafusion_expr_value(
             attr_key_case_sensitive,
             missing_data_passes,
         } => {
-            println!("logical_expr = {logical_expr:#?}");
-            println!("eval scope = {scope:?}");
             // resolve the source RecordBatch for this scope
             let source_rb = match scope {
-                DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_) => {
-                    otap_batch.root_record_batch().map(Cow::Borrowed)
+                // When evaluating in attribute context, Record(Signal) means the attribute
+                // batch (the "current" record being processed), not the root signal batch.
+                DataScope::Record => {
+                    if let Some(ref attrs_id) = eval_ctx.attribute_identifier {
+                        let payload_type = eval_ctx.payload_type(otap_batch);
+                        let opt = otap_batch.get(payload_type);
+                        opt.map(Cow::Borrowed)
+                    } else {
+                        otap_batch.root_record_batch().map(Cow::Borrowed)
+                    }
                 }
-                DataScope::Record(RecordScope::Child(child)) => match child {
-                    ChildRecordKind::DataPoint => match &eval_ctx.data_point_type {
-                        Some(dp_type) => otap_batch.get(dp_type.payload_type()).map(Cow::Borrowed),
-                        None => {
-                            return Err(Error::ExecutionError {
-                                cause: format!(
-                                    "Expr planned with source DataScope {scope:?} but no data_point_type in eval context",
-                                ),
-                            });
-                        }
-                    },
+                DataScope::Parent(_) => otap_batch.root_record_batch().map(Cow::Borrowed),
+                DataScope::ChildRecord => match &eval_ctx.data_point_type {
+                    Some(dp_type) => otap_batch.get(dp_type.payload_type()).map(Cow::Borrowed),
+                    None => {
+                        return Err(Error::ExecutionError {
+                            cause: format!(
+                                "Expr planned with source DataScope {scope:?} but no data_point_type in eval context",
+                            ),
+                        });
+                    }
                 },
                 DataScope::Attribute(attrs_id, key, path) => {
                     let attrs_payload_type =
@@ -338,9 +350,6 @@ pub(super) fn eval_datafusion_expr_value(
                 }
                 DataScope::StaticScalar => Some(Cow::Borrowed(SCALAR_RECORD_BATCH_INPUT.deref())),
             };
-
-            println!("source rb:");
-            arrow::util::pretty::print_batches(&[source_rb.as_deref().unwrap().clone()]).unwrap();
 
             let source_rb = match source_rb {
                 Some(rb) => rb,
@@ -371,7 +380,14 @@ pub(super) fn eval_datafusion_expr_value(
 
             // project the source RecordBatch to match the physical expression's expected schema
             let projected_rb = if *scope != DataScope::StaticScalar {
-                match projection.project_with_options(source_rb.as_ref(), projection_opts)? {
+                // When in attribute context, use the special attrs projection which handles
+                // the virtual "value" column by replacing it with the actual typed column.
+                let projected = if eval_ctx.attribute_identifier.is_some() {
+                    projection.project_attrs_record_batch(source_rb.as_ref(), projection_opts)?
+                } else {
+                    projection.project_with_options(source_rb.as_ref(), projection_opts)?
+                };
+                match projected {
                     Some(projected) => projected,
                     None => {
                         // required columns missing
@@ -440,9 +456,6 @@ pub(super) fn join_and_eval_value(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> Result<Option<ScopedValue>> {
-
-    println!("----------- DOING JOIN AND EVAL ---------");
-
     // evaluate all children
     let num_children = children.len();
     let mut child_results = Vec::with_capacity(num_children);
@@ -471,10 +484,8 @@ pub(super) fn join_and_eval_value(
     // convert ScopedValues to JoinInputs for the join boundary
     let join_inputs: Vec<JoinInput> = child_results
         .into_iter()
-        .map(|sv| scoped_value_to_join_input(sv, otap_batch))
+        .map(|sv| scoped_value_to_join_input(sv, otap_batch, eval_ctx))
         .collect::<Result<Vec<_>>>()?;
-
-    println!("join inputs = {join_inputs:#?}");
 
     // perform the join
     // TODO: actually finally fix this TODO as part of this work
@@ -484,10 +495,6 @@ pub(super) fn join_and_eval_value(
     } else {
         multi_join(&join_inputs, otap_batch)?
     };
-
-    println!("joined_rb scope = {result_scope:?}");
-    arrow::util::pretty::print_batches(&[joined_rb.clone()]).unwrap();
-
 
     // evaluate the expression on the joined RecordBatch
     let LeafEval::DatafusionExpr {
@@ -515,14 +522,10 @@ pub(super) fn join_and_eval_value(
             // TODO:- need to do the appropriate missing data stuff here?
             // The reason I'm questioning this is because if all the children returned, projection
             // should always pass?
-            return Ok(None)
+            return Ok(None);
         }
     };
 
-    println!("projected_db =");
-    arrow::util::pretty::print_batches(&[projected_rb.clone()]).unwrap();
-
-    println!("expr = {logical_expr:#}");
     // handle AnyValue columns
     let any_value_indices = find_any_value_columns(projected_rb.schema_ref());
     let mut result_vals = if any_value_indices.is_empty() || *eval_anyval_as_struct {
@@ -552,9 +555,6 @@ pub(super) fn join_and_eval_value(
         DataScope::clone(&result_scope),
         &joined_rb,
     );
-
-
-    println!("result = {result:?}");
 
     Ok(Some(result))
 }
@@ -823,18 +823,11 @@ pub(crate) fn resolve_attrs_payload_type(
     eval_ctx: &EvalContext<'_>,
 ) -> Result<ArrowPayloadType> {
     match *attrs_id {
-        AttributesIdentifier::Record(RecordScope::Signal) => Ok(match otap_batch.root_payload_type() {
+        AttributesIdentifier::Record => Ok(match otap_batch.root_payload_type() {
             ArrowPayloadType::Logs => ArrowPayloadType::LogAttrs,
             ArrowPayloadType::Spans => ArrowPayloadType::SpanAttrs,
             _ => ArrowPayloadType::MetricAttrs,
         }),
-        AttributesIdentifier::Record(RecordScope::Child(ChildRecordKind::DataPoint)) => {
-            eval_ctx.data_point_type.as_ref().map(MetricDataPointType::dp_attrs_payload_type).ok_or(Error::ExecutionError {
-                                cause: format!(
-                                    "Attr access planned with source attrs_id {attrs_id:?} but no data_point_type in eval context",
-                                ),
-                            })
-        },
         AttributesIdentifier::NonRecord(payload_type) => Ok(payload_type),
     }
 }
@@ -846,11 +839,13 @@ pub(crate) fn resolve_attrs_payload_type(
 pub(crate) fn scoped_value_to_join_input(
     sv: ScopedValue,
     otap_batch: &OtapArrowRecords,
+    eval_ctx: &EvalContext<'_>,
 ) -> Result<JoinInput> {
-    let is_root = matches!(
-        sv.scope,
-        DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_)
-    );
+    // When in attribute context, Record means the attribute batch, not the
+    // root signal batch.
+    let in_attr_context = eval_ctx.attribute_identifier.is_some();
+
+    let is_root = matches!(sv.scope, DataScope::Record | DataScope::Parent(_)) && !in_attr_context;
 
     let mut result = JoinInput {
         values: sv.values,
@@ -932,7 +927,7 @@ fn materialize_id_mask_to_value(
         }
     };
 
-    let (id_col, result_record_scope) = match mask_scope {
+    let (id_col, result_scope) = match mask_scope {
         None => {
             Err(Error::ExecutionError {
                 cause: "cannot materialize value from ID mask of variant Some/NotSome without specified data scope".into()
@@ -945,20 +940,8 @@ fn materialize_id_mask_to_value(
         }
         Some(DataScope::Attribute(attrs_id, _, _)) | Some(DataScope::AttributesAll(attrs_id)) => {
             match attrs_id {
-                AttributesIdentifier::Record(RecordScope::Signal) => {
-                    Ok((root_rb.column_by_name(consts::ID), RecordScope::Signal))
-                }
-                AttributesIdentifier::Record(RecordScope::Child(ChildRecordKind::DataPoint)) => {
-                    let metric_dp_type = eval_ctx.data_point_type.as_ref().ok_or_else(missing_dp_error)?;
-                    let Some(metric_dp_batch) = otap_batch.get(metric_dp_type.payload_type())
-                    else {
-                        return Ok(None);
-                    };
-
-                    Ok((
-                        metric_dp_batch.column_by_name(consts::ID),
-                        RecordScope::Child(ChildRecordKind::DataPoint),
-                    ))
+                AttributesIdentifier::Record => {
+                    Ok((root_rb.column_by_name(consts::ID), DataScope::Record))
                 }
                 AttributesIdentifier::NonRecord(payload_type) => Ok((
                     match payload_type {
@@ -982,14 +965,14 @@ fn materialize_id_mask_to_value(
                             });
                         }
                     },
-                    RecordScope::Signal,
+                    DataScope::Record,
                 )),
             }
         }
-        Some(DataScope::Record(RecordScope::Signal)) | Some(DataScope::RootParent(_)) => {
-            Ok((root_rb.column_by_name(consts::ID), RecordScope::Signal))
+        Some(DataScope::Record) | Some(DataScope::Parent(_)) => {
+            Ok((root_rb.column_by_name(consts::ID), DataScope::Record))
         }
-        Some(DataScope::Record(RecordScope::Child(ChildRecordKind::DataPoint))) => {
+        Some(DataScope::ChildRecord) => {
             let metric_dp_type = eval_ctx.data_point_type.as_ref().ok_or_else(missing_dp_error)?;
             let Some(metric_dp_batch) = otap_batch.get(metric_dp_type.payload_type()) else {
                 return Ok(None);
@@ -997,7 +980,7 @@ fn materialize_id_mask_to_value(
 
             Ok((
                 metric_dp_batch.column_by_name(consts::ID),
-                RecordScope::Child(ChildRecordKind::DataPoint),
+                DataScope::ChildRecord,
             ))
         }
     }?;
@@ -1017,9 +1000,9 @@ fn materialize_id_mask_to_value(
         }
     };
 
-    let result_rb = match result_record_scope {
-        RecordScope::Signal => root_rb,
-        RecordScope::Child(ChildRecordKind::DataPoint) => {
+    let result_rb = match result_scope {
+        DataScope::Record | DataScope::Parent(_) => root_rb,
+        DataScope::ChildRecord => {
             let metric_dp_type = eval_ctx
                 .data_point_type
                 .as_ref()
@@ -1029,11 +1012,16 @@ fn materialize_id_mask_to_value(
             };
             metric_dp_batch
         }
+        DataScope::Attribute(_, _, _) | DataScope::AttributesAll(_) | DataScope::StaticScalar => {
+            return Err(Error::ExecutionError {
+                cause: "unexpected scope for IdMask materialization".into(),
+            });
+        }
     };
 
     Ok(Some(ScopedValue::new(
         ColumnarValue::Array(Arc::new(selection_vec)),
-        DataScope::Record(result_record_scope),
+        result_scope,
         result_rb,
     )))
 }
@@ -1430,35 +1418,48 @@ pub fn align_attrs_to_record(
                 (Some(dp_rb), Some(root_rb)) => {
                     if matches!(value.scope, DataScope::AttributesAll(_)) {
                         // Two-step: AttributesAll -> root -> data points
-                        let root_aligned =
-                            align_value_to_record(value, RecordScope::Signal, root_rb, otap_batch)?;
+                        let root_aligned = align_value_to_record(
+                            value,
+                            Rc::new(DataScope::Record),
+                            root_rb,
+                            otap_batch,
+                            eval_ctx,
+                        )?;
                         align_value_to_record(
                             root_aligned,
-                            RecordScope::Child(ChildRecordKind::DataPoint),
+                            Rc::new(DataScope::ChildRecord),
                             dp_rb,
                             otap_batch,
+                            eval_ctx,
                         )
                     } else {
                         // Direct two-hop join via ChildRecordToNonRecordAttrsJoin
                         align_value_to_record(
                             value,
-                            RecordScope::Child(ChildRecordKind::DataPoint),
+                            Rc::new(DataScope::ChildRecord),
                             dp_rb,
                             otap_batch,
+                            eval_ctx,
                         )
                     }
                 }
                 _ => Ok(value),
             }
         }
-        AttributesIdentifier::Record(RecordScope::Signal) | AttributesIdentifier::NonRecord(_) => {
+        AttributesIdentifier::Record => {
             if let Some(root_rb) = otap_batch.root_record_batch() {
-                align_value_to_record(value, RecordScope::Signal, root_rb, otap_batch)
+                align_value_to_record(
+                    value,
+                    Rc::new(DataScope::Record),
+                    root_rb,
+                    otap_batch,
+                    eval_ctx,
+                )
             } else {
                 Ok(value)
             }
         }
-        AttributesIdentifier::Record(RecordScope::Child(ChildRecordKind::DataPoint)) => {
+        AttributesIdentifier::NonRecord(_) => {
             if let Some(data_points_rb) = eval_ctx
                 .data_point_type
                 .as_ref()
@@ -1466,9 +1467,10 @@ pub fn align_attrs_to_record(
             {
                 align_value_to_record(
                     value,
-                    RecordScope::Child(ChildRecordKind::DataPoint),
+                    Rc::new(DataScope::ChildRecord),
                     data_points_rb,
                     otap_batch,
+                    eval_ctx,
                 )
             } else {
                 Ok(value)
@@ -1482,14 +1484,40 @@ fn align_value_to_record_v2(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> ScopedValue {
-    let (record_rb, record_scope) = match eval_ctx.data_point_type {
-        Some(dp_type) => (
-            otap_batch.get(dp_type.payload_type()),
-            RecordScope::Child(ChildRecordKind::DataPoint),
-        ),
-        None => (otap_batch.root_record_batch(), RecordScope::Signal),
+    // Determine the target batch for alignment based on evaluation context:
+    // 1. Attribute context: align to the attribute batch
+    // 2. Data point context: align to the data point batch
+    // 3. Default: align to the root signal batch
+    let record_rb = match eval_ctx.attribute_identifier {
+        Some(_) => eval_ctx.payload_type(otap_batch),
+        None => {
+            if eval_ctx.data_point_type.is_some() {
+                // Use data-point batch for alignment
+                return align_value_to_record_v2_inner(
+                    value,
+                    otap_batch,
+                    eval_ctx,
+                    DataScope::ChildRecord,
+                );
+            }
+            // Use root batch
+            return align_value_to_record_v2_inner(value, otap_batch, eval_ctx, DataScope::Record);
+        }
     };
-    align_value_to_record(value, record_scope, record_rb.unwrap(), otap_batch).unwrap()
+    let rb = otap_batch.get(record_rb).unwrap();
+    align_value_to_record_v2_inner(value, otap_batch, eval_ctx, DataScope::Record)
+}
+
+/// Inner alignment function that takes a target scope directly.
+fn align_value_to_record_v2_inner(
+    value: ScopedValue,
+    otap_batch: &OtapArrowRecords,
+    eval_ctx: &EvalContext<'_>,
+    target_scope: DataScope,
+) -> ScopedValue {
+    let left_scope = Rc::new(target_scope);
+    let root_rb = otap_batch.root_record_batch().unwrap();
+    align_value_to_record(value, left_scope, root_rb, otap_batch, eval_ctx).unwrap()
 }
 
 /// Converts the row order of the passed value to match the row order of the "record" (e.g, the
@@ -1501,17 +1529,18 @@ fn align_value_to_record_v2(
 /// that they match the record row order by invoking join.
 pub(crate) fn align_value_to_record(
     value: ScopedValue,
-    record_scope: RecordScope,
+    left_scope: Rc<DataScope>,
     record_rb: &RecordBatch,
     otap_batch: &OtapArrowRecords,
+    eval_ctx: &EvalContext<'_>,
 ) -> Result<ScopedValue> {
     let left_input = JoinInput::new(
         ColumnarValue::create_null_array(record_rb.num_rows()),
-        Rc::new(DataScope::Record(record_scope)),
+        left_scope,
         record_rb,
     );
 
-    let right_input = scoped_value_to_join_input(value, otap_batch)?;
+    let right_input = scoped_value_to_join_input(value, otap_batch, eval_ctx)?;
 
     let (result_rb, result_scope) = join(&left_input, &right_input, otap_batch)?;
 
@@ -1525,10 +1554,7 @@ pub(crate) fn align_value_to_record(
         })?
         .clone();
 
-    debug_assert!(matches!(
-        result_scope.as_ref(),
-        DataScope::Record(result_record_scope) if record_scope == *result_record_scope
-    ));
+    debug_assert!(matches!(result_scope.as_ref(), DataScope::Record));
 
     Ok(ScopedValue::new(
         ColumnarValue::Array(col),
