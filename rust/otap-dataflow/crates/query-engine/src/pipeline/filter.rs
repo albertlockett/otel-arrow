@@ -108,6 +108,7 @@ impl PipelineStage for FilterPipelineStage {
     async fn execute_on_attributes(
         &mut self,
         attrs_record_batch: RecordBatch,
+        otap_batch: &OtapArrowRecords,
         session_context: &SessionContext,
         _config_options: &ConfigOptions,
         _task_context: Arc<TaskContext>,
@@ -120,7 +121,12 @@ impl PipelineStage for FilterPipelineStage {
 
         let result = self.predicate.evaluate_on_attrs_batch(
             &attrs_record_batch,
-            &EvalContext::new(session_context, exec_state),
+            &EvalContext::new_with_record_override(
+                session_context,
+                exec_state,
+                &attrs_record_batch,
+            ),
+            otap_batch,
         )?;
 
         let selection_vec = scoped_value_to_boolean_array(result, attrs_record_batch.num_rows())?;
