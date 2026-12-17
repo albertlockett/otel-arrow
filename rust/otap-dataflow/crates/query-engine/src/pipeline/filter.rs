@@ -229,7 +229,8 @@ impl FilterPipelineStage {
         // if necessary, align the result of the predicate eval to the row order of the data point
         // record batch
         if matches!(predicate_eval_value.values, ColumnarValue::Array(_)) {
-            let is_aligned = matches!(predicate_eval_value.scope, DataScope::ChildRecord,);
+            // DataScope::Record is the only record-level scope now
+            let is_aligned = matches!(predicate_eval_value.scope, DataScope::Record);
             if !is_aligned {
                 let Some(metrics_dp_record_batch) =
                     otap_batch.get(metric_data_point_type.payload_type())
@@ -256,7 +257,7 @@ impl FilterPipelineStage {
                 }
                 predicate_eval_value = align_value_to_record(
                     predicate_eval_value,
-                    Rc::new(DataScope::ChildRecord),
+                    Rc::new(DataScope::Record),
                     metrics_dp_record_batch,
                     otap_batch,
                     &eval_ctx,

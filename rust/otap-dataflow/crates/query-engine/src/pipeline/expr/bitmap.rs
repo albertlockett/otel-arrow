@@ -322,14 +322,6 @@ fn scoped_value_to_id_mask(
             }
         }
 
-        DataScope::ChildRecord => {
-            // we don't yet support expression evaluation that would need to convert
-            // the ID column from record batch representing a repeated child type
-            // (like metric data points) into an ID bitmap.
-            Err(Error::NotYetSupportedError {
-                message: "conversion of child record scoped expression values to bitmap".into(),
-            })
-        }
         DataScope::Attribute(_, _, _) | DataScope::AttributesAll(_) => {
             // attribute-scoped: use parent_ids to populate an IdBitmap
             let parent_ids = sv

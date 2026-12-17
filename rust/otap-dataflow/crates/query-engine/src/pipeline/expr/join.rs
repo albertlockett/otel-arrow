@@ -48,6 +48,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::error::{Error, Result};
+use crate::pipeline::expr::types::MetricDataPointType;
 use crate::pipeline::expr::{DataScope, arg_column_name};
 use crate::pipeline::planner::AttributesIdentifier;
 
@@ -67,13 +68,17 @@ pub(crate) struct JoinInput {
     pub(crate) scope_ids: Option<ArrayRef>,
     /// Resource ID column (from root batch's resource.id struct field).
     pub(crate) resource_ids: Option<ArrayRef>,
+    /// Data point type indicating this is a data-point context (not root).
+    pub(crate) data_point_type: Option<MetricDataPointType>,
 }
 
 impl JoinInput {
-    pub fn new(values: ColumnarValue, data_scope: Rc<DataScope>, source: &RecordBatch) -> Self {
-        let is_root =
-            *data_scope == DataScope::Record || matches!(data_scope.as_ref(), DataScope::Parent(_));
-
+    pub fn new(
+        values: ColumnarValue,
+        data_scope: Rc<DataScope>,
+        source: &RecordBatch,
+        data_point_type: Option<MetricDataPointType>,
+    ) -> Self {
         let mut result = Self {
             values,
             data_scope,
@@ -81,9 +86,11 @@ impl JoinInput {
             parent_ids: source.column_by_name(consts::PARENT_ID).cloned(),
             scope_ids: None,
             resource_ids: None,
+            data_point_type,
         };
 
-        if is_root {
+        if result.data_point_type.is_none() {
+            // root context: extract resource and scope IDs from struct columns
             if let Ok(Some(resource_ids)) = get_optional_array_from_struct_array_from_record_batch(
                 source,
                 consts::RESOURCE,
@@ -108,6 +115,7 @@ impl JoinInput {
         values: ColumnarValue,
         data_scope: Rc<DataScope>,
         parent_ids: ArrayRef,
+        data_point_type: Option<MetricDataPointType>,
     ) -> Self {
         Self {
             values,
@@ -116,6 +124,7 @@ impl JoinInput {
             parent_ids: Some(parent_ids),
             scope_ids: None,
             resource_ids: None,
+            data_point_type,
         }
     }
 }
@@ -157,16 +166,18 @@ pub fn join<'a>(
             let join_result = EqualScopeJoin::default().join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
         }
+        // Record or Parent joining to Record or Parent.
+        // If left is a data-point context (data_point_type set), use ChildRecordToRootJoin
+        // which joins via child.parent_id -> root.id; otherwise use EqualScopeJoin.
         (DataScope::Record | DataScope::Parent(_), DataScope::Record | DataScope::Parent(_)) => {
-            let join_result = EqualScopeJoin::default().join(left, right, otap_batch)?;
-            Ok((join_result, left.data_scope.clone()))
-        }
-        // Child record (e.g. data point) joining to root record: broadcast parent values
-        // to each child row via child.parent_id -> root.id.
-        (DataScope::ChildRecord, DataScope::Record | DataScope::Parent(_)) => {
-            let join_exec = ChildRecordToRootJoin;
-            let join_result = join_exec.join(left, right, otap_batch)?;
-            Ok((join_result, left.data_scope.clone()))
+            if left.data_point_type.is_some() {
+                let join_exec = ChildRecordToRootJoin;
+                let join_result = join_exec.join(left, right, otap_batch)?;
+                Ok((join_result, left.data_scope.clone()))
+            } else {
+                let join_result = EqualScopeJoin::default().join(left, right, otap_batch)?;
+                Ok((join_result, left.data_scope.clone()))
+            }
         }
 
         (DataScope::Attribute(left_attrs_id, _, _), DataScope::Attribute(right_attrs_id, _, _)) => {
@@ -188,10 +199,9 @@ pub fn join<'a>(
         }
         // Child records (e.g. data points) joining to non-record attributes (resource/scope)
         // require a two-hop join through the root batch.
-        (
-            DataScope::ChildRecord,
-            DataScope::Attribute(AttributesIdentifier::NonRecord(pt), _, _),
-        ) => {
+        (DataScope::Record, DataScope::Attribute(AttributesIdentifier::NonRecord(pt), _, _))
+            if left.data_point_type.is_some() =>
+        {
             let join_exec = ChildRecordToNonRecordAttrsJoin::new(*pt);
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
@@ -433,6 +443,7 @@ pub fn multi_join(
             parent_ids: accum_parent_ids.clone(),
             scope_ids: accum_scope_ids.clone(),
             resource_ids: accum_resource_ids.clone(),
+            data_point_type: None,
         };
 
         let (alignment, new_scope) = compute_join_alignment(&accum_result, result, otap_batch)?;
@@ -981,7 +992,7 @@ impl JoinExec for RecordToAttributesJoin {
         // choose the correct ID column type; child record batches (such as metric data points)
         // have a u32 ID column. by contrast non-child records (such as the root signal type) have
         // a u16 ID column
-        let is_u32_ids = matches!(left.data_scope.as_ref(), DataScope::ChildRecord);
+        let is_u32_ids = left.data_point_type.is_some();
 
         let left_ids = if !is_u32_ids {
             match self.attrs_id {
@@ -2047,6 +2058,7 @@ mod test {
             parent_ids: None,
             scope_ids: None,
             resource_ids: None,
+            data_point_type: None,
         }
     }
 

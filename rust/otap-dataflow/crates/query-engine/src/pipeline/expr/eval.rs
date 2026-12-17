@@ -139,7 +139,7 @@ impl<'a> EvalContext<'a> {
         match self.data_point_type.as_ref() {
             Some(_dp_type) => otap_batch
                 .get(_dp_type.payload_type())
-                .map(|rb| (rb, DataScope::ChildRecord)),
+                .map(|rb| (rb, DataScope::Record)),
             None => otap_batch
                 .root_record_batch()
                 .map(|rb| (rb, DataScope::Record)),
@@ -311,28 +311,21 @@ pub(super) fn eval_datafusion_expr_value(
         } => {
             // resolve the source RecordBatch for this scope
             let source_rb = match scope {
-                // When evaluating in attribute context, Record(Signal) means the attribute
-                // batch (the "current" record being processed), not the root signal batch.
+                // When evaluating in attribute context, Record means the attribute batch.
+                // When evaluating in data-point context, Record means the data-point batch.
+                // Otherwise, Record means the root signal batch.
                 DataScope::Record => {
                     if let Some(ref attrs_id) = eval_ctx.attribute_identifier {
                         let payload_type = eval_ctx.payload_type(otap_batch);
-                        let opt = otap_batch.get(payload_type);
-                        opt.map(Cow::Borrowed)
+                        otap_batch.get(payload_type).map(Cow::Borrowed)
+                    } else if eval_ctx.data_point_type.is_some() {
+                        let dp_type = eval_ctx.data_point_type.as_ref().unwrap();
+                        otap_batch.get(dp_type.payload_type()).map(Cow::Borrowed)
                     } else {
                         otap_batch.root_record_batch().map(Cow::Borrowed)
                     }
                 }
                 DataScope::Parent(_) => otap_batch.root_record_batch().map(Cow::Borrowed),
-                DataScope::ChildRecord => match &eval_ctx.data_point_type {
-                    Some(dp_type) => otap_batch.get(dp_type.payload_type()).map(Cow::Borrowed),
-                    None => {
-                        return Err(Error::ExecutionError {
-                            cause: format!(
-                                "Expr planned with source DataScope {scope:?} but no data_point_type in eval context",
-                            ),
-                        });
-                    }
-                },
                 DataScope::Attribute(attrs_id, key, path) => {
                     let attrs_payload_type =
                         resolve_attrs_payload_type(attrs_id, otap_batch, eval_ctx)?;
@@ -854,6 +847,7 @@ pub(crate) fn scoped_value_to_join_input(
         parent_ids: sv.parent_ids,
         scope_ids: None,
         resource_ids: None,
+        data_point_type: None,
     };
 
     // for root-scoped results, extract scope_ids and resource_ids from the root batch
@@ -970,18 +964,17 @@ fn materialize_id_mask_to_value(
             }
         }
         Some(DataScope::Record) | Some(DataScope::Parent(_)) => {
-            Ok((root_rb.column_by_name(consts::ID), DataScope::Record))
-        }
-        Some(DataScope::ChildRecord) => {
-            let metric_dp_type = eval_ctx.data_point_type.as_ref().ok_or_else(missing_dp_error)?;
-            let Some(metric_dp_batch) = otap_batch.get(metric_dp_type.payload_type()) else {
-                return Ok(None);
+            // In data-point context, use the data-point batch's ID column;
+            // otherwise use the root batch's ID column.
+            let id_col = if eval_ctx.data_point_type.is_some() {
+                let dp_type = eval_ctx.data_point_type.as_ref().ok_or_else(missing_dp_error)?;
+                otap_batch.get(dp_type.payload_type()).and_then(|rb: &RecordBatch| {
+                    rb.column_by_name(consts::ID)
+                })
+            } else {
+                root_rb.column_by_name(consts::ID)
             };
-
-            Ok((
-                metric_dp_batch.column_by_name(consts::ID),
-                DataScope::ChildRecord,
-            ))
+            Ok((id_col, DataScope::Record))
         }
     }?;
 
@@ -1001,16 +994,12 @@ fn materialize_id_mask_to_value(
     };
 
     let result_rb = match result_scope {
-        DataScope::Record | DataScope::Parent(_) => root_rb,
-        DataScope::ChildRecord => {
-            let metric_dp_type = eval_ctx
-                .data_point_type
-                .as_ref()
-                .ok_or_else(missing_dp_error)?;
-            let Some(metric_dp_batch) = otap_batch.get(metric_dp_type.payload_type()) else {
-                return Ok(None);
-            };
-            metric_dp_batch
+        DataScope::Record | DataScope::Parent(_) => {
+            if let Some(dp_type) = eval_ctx.data_point_type.as_ref() {
+                otap_batch.get(dp_type.payload_type()).unwrap_or(root_rb)
+            } else {
+                root_rb
+            }
         }
         DataScope::Attribute(_, _, _) | DataScope::AttributesAll(_) | DataScope::StaticScalar => {
             return Err(Error::ExecutionError {
@@ -1427,7 +1416,7 @@ pub fn align_attrs_to_record(
                         )?;
                         align_value_to_record(
                             root_aligned,
-                            Rc::new(DataScope::ChildRecord),
+                            Rc::new(DataScope::Record),
                             dp_rb,
                             otap_batch,
                             eval_ctx,
@@ -1436,7 +1425,7 @@ pub fn align_attrs_to_record(
                         // Direct two-hop join via ChildRecordToNonRecordAttrsJoin
                         align_value_to_record(
                             value,
-                            Rc::new(DataScope::ChildRecord),
+                            Rc::new(DataScope::Record),
                             dp_rb,
                             otap_batch,
                             eval_ctx,
@@ -1467,7 +1456,7 @@ pub fn align_attrs_to_record(
             {
                 align_value_to_record(
                     value,
-                    Rc::new(DataScope::ChildRecord),
+                    Rc::new(DataScope::Record),
                     data_points_rb,
                     otap_batch,
                     eval_ctx,
@@ -1488,36 +1477,32 @@ fn align_value_to_record_v2(
     // 1. Attribute context: align to the attribute batch
     // 2. Data point context: align to the data point batch
     // 3. Default: align to the root signal batch
-    let record_rb = match eval_ctx.attribute_identifier {
-        Some(_) => eval_ctx.payload_type(otap_batch),
+    let target_rb = match eval_ctx.attribute_identifier {
+        Some(_) => {
+            let payload_type = eval_ctx.payload_type(otap_batch);
+            otap_batch.get(payload_type).unwrap()
+        }
         None => {
             if eval_ctx.data_point_type.is_some() {
-                // Use data-point batch for alignment
-                return align_value_to_record_v2_inner(
-                    value,
-                    otap_batch,
-                    eval_ctx,
-                    DataScope::ChildRecord,
-                );
+                let dp_type = eval_ctx.data_point_type.as_ref().unwrap();
+                otap_batch.get(dp_type.payload_type()).unwrap()
+            } else {
+                otap_batch.root_record_batch().unwrap()
             }
-            // Use root batch
-            return align_value_to_record_v2_inner(value, otap_batch, eval_ctx, DataScope::Record);
         }
     };
-    let rb = otap_batch.get(record_rb).unwrap();
-    align_value_to_record_v2_inner(value, otap_batch, eval_ctx, DataScope::Record)
+    align_value_to_record_v2_inner(value, otap_batch, eval_ctx, target_rb)
 }
 
-/// Inner alignment function that takes a target scope directly.
+/// Inner alignment function that takes a target batch directly.
 fn align_value_to_record_v2_inner(
     value: ScopedValue,
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
-    target_scope: DataScope,
+    target_rb: &RecordBatch,
 ) -> ScopedValue {
-    let left_scope = Rc::new(target_scope);
-    let root_rb = otap_batch.root_record_batch().unwrap();
-    align_value_to_record(value, left_scope, root_rb, otap_batch, eval_ctx).unwrap()
+    let left_scope = Rc::new(DataScope::Record);
+    align_value_to_record(value, left_scope, target_rb, otap_batch, eval_ctx).unwrap()
 }
 
 /// Converts the row order of the passed value to match the row order of the "record" (e.g, the
@@ -1538,6 +1523,7 @@ pub(crate) fn align_value_to_record(
         ColumnarValue::create_null_array(record_rb.num_rows()),
         left_scope,
         record_rb,
+        eval_ctx.data_point_type().copied(),
     );
 
     let right_input = scoped_value_to_join_input(value, otap_batch, eval_ctx)?;

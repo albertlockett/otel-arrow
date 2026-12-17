@@ -626,14 +626,14 @@ impl PipelineStage for ConditionalPipelineStage {
                                 if let Some(dp_rb) = otap_batch.get(dp_type.payload_type()) {
                                     scoped_value = align_value_to_record(
                                         scoped_value,
-                                        Rc::new(DataScope::ChildRecord),
+                                        Rc::new(DataScope::Record),
                                         dp_rb,
                                         &otap_batch,
                                         &eval_ctx,
                                     )?
                                 }
                             }
-                            DataScope::ChildRecord | DataScope::StaticScalar => {
+                            DataScope::StaticScalar => {
                                 // no alignment needed
                             }
                         };

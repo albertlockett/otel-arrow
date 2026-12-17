@@ -931,7 +931,7 @@ impl<'a> PipelinePlanner<'a> {
                         true
                     }
                     DataScope::StaticScalar => false,
-                    DataScope::Record | DataScope::Parent(_) | DataScope::ChildRecord => {
+                    DataScope::Record | DataScope::Parent(_) => {
                         // walk the DataFusion Expr tree looking for column references
                         if let LeafEval::DatafusionExpr { logical_expr, .. } = eval {
                             let mut found = false;

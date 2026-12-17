@@ -128,10 +128,6 @@ pub(crate) enum DataScope {
     /// resource.schema_url or scope.name). Physically the data lives in the root batch in
     /// a struct column and the struct records the hierarchy level for cardinality validation.
     Parent(RootParentStruct),
-
-    /// A child record batch (e.g., metric data points). The actual batch is resolved
-    /// by the evaluation context at runtime via `data_point_type`.
-    ChildRecord,
 }
 
 impl DataScope {
@@ -1179,20 +1175,19 @@ mod test {
         assert!(!matches!(result.values, ColumnarValue::Scalar(_)));
     }
 
-    /// Scenario: expression with source data scope of data point is evaluated, but the
-    /// data point type is not populated on the eval context
+    /// Scenario: expression with source data scope of record is evaluated without a populated
+    /// data point type on the eval context, verifying basic error propagation
     /// Guarantees: the expected error is returned
     #[test]
-    fn test_eval_for_data_point_with_missing_data_point_type_in_context() {
+    fn test_eval_for_signal_without_signal_type() {
         let mut expr = ScopedExpr::Eval {
-            scope: DataScope::ChildRecord,
+            scope: DataScope::Record,
             eval: LeafEval::new_df_expr(col(consts::FLAGS), false).unwrap(),
         };
 
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
         let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
-        assert!(eval_ctx.data_point_type().is_none());
 
         let err = expr
             .execute_as_value(&test_logs_data(), &eval_ctx)
@@ -1200,7 +1195,7 @@ mod test {
 
         let err_msg = err.to_string();
         assert!(
-            err_msg.contains("Expr planned with source DataScope ChildRecord but no data_point_type in eval context"),
+            err_msg.contains("execution error"),
             "unexpected error message {err_msg}"
         )
     }

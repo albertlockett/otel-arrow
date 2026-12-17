@@ -311,10 +311,7 @@ impl AssignPipelineStage {
                 Some(attrs_id)
             }
             // already aligned to the record / scalar / child record, no alignment needed ..
-            DataScope::Record
-            | DataScope::Parent(_)
-            | DataScope::StaticScalar
-            | DataScope::ChildRecord => None,
+            DataScope::Record | DataScope::Parent(_) | DataScope::StaticScalar => None,
         };
 
         if let Some(attrs_id) = source_scope_attrs_id {
@@ -376,6 +373,7 @@ impl AssignPipelineStage {
                     ColumnarValue::Scalar(ScalarValue::Null),
                     Rc::new(dest_scope.clone()),
                     root_batch,
+                    eval_ctx.data_point_type().copied(),
                 ),
                 &scoped_value_to_join_input(scoped_value, &otap_batch, eval_ctx)?,
                 &OtapArrowRecords::Logs(Logs::default()),
@@ -576,10 +574,7 @@ impl AssignPipelineStage {
         // a join to expand and reorder the values to match the root batch row count.
         let already_aligned = scoped_value.scope.is_scalar()
             || &scoped_value.scope == dest_scope.as_ref()
-            || matches!(
-                scoped_value.scope,
-                DataScope::Record | DataScope::Parent(_) | DataScope::ChildRecord
-            );
+            || matches!(scoped_value.scope, DataScope::Record | DataScope::Parent(_));
 
         if !already_aligned {
             let DataScope::Attribute(attrs_id, _, _) = scoped_value.scope else {
@@ -592,6 +587,7 @@ impl AssignPipelineStage {
                     ColumnarValue::Scalar(ScalarValue::Null),
                     Rc::clone(dest_scope),
                     root_batch,
+                    eval_ctx.data_point_type().copied(),
                 ),
                 &scoped_value_to_join_input(scoped_value, &otap_batch, eval_ctx)?,
                 &OtapArrowRecords::Logs(Logs::default()),
@@ -714,6 +710,7 @@ impl AssignPipelineStage {
                     ColumnarValue::Scalar(ScalarValue::Null), // empty placeholder,
                     Rc::clone(&self.dest_scopes[i]),
                     Arc::new(parent_ids.clone()),
+                    eval_ctx.data_point_type().copied(),
                 );
 
                 let vals_take_indices = match eval_result.data_scope.as_ref() {
@@ -732,11 +729,6 @@ impl AssignPipelineStage {
                     }
                     DataScope::Record | DataScope::Parent(_) => RecordAttrsToRecordJoin::new()
                         .rows_to_take(left_join_input, &eval_result, otap_batch)?,
-                    DataScope::ChildRecord => RecordAttrsToRecordJoin::new().rows_to_take(
-                        left_join_input,
-                        &eval_result,
-                        otap_batch,
-                    )?,
                     DataScope::StaticScalar => {
                         // safety: if the data scope was scalar, the result would have also been a
                         // Scalar which would have been handled above where we checked the
@@ -847,6 +839,7 @@ impl AssignPipelineStage {
                     ColumnarValue::Scalar(ScalarValue::Null),
                     Rc::clone(&self.dest_scopes[i]),
                     Arc::clone(&update_parent_ids),
+                    eval_ctx.data_point_type().copied(),
                 );
 
                 let vals_take_indices = match eval_result.data_scope.as_ref() {
@@ -865,11 +858,6 @@ impl AssignPipelineStage {
                     }
                     DataScope::Record | DataScope::Parent(_) => RecordAttrsToRecordJoin::new()
                         .rows_to_take(left_join_input, &eval_result, otap_batch)?,
-                    DataScope::ChildRecord => RecordAttrsToRecordJoin::new().rows_to_take(
-                        left_join_input,
-                        &eval_result,
-                        otap_batch,
-                    )?,
                     DataScope::StaticScalar => unreachable!("unexpected array for scalar scope"),
                 };
 
@@ -1653,7 +1641,7 @@ fn align_non_record_attrs_to_data_point(
     {
         return Ok(Some(align_value_to_record(
             sv,
-            Rc::new(DataScope::ChildRecord),
+            Rc::new(DataScope::Record),
             data_points_rb,
             otap_batch,
             eval_ctx,
@@ -2303,16 +2291,6 @@ fn validate_expr_cardinality(
                 // destination must be something that has a one:many relationship with root like
                 // resource or scope
                 DataScope::Record | DataScope::Parent(_) => false,
-                DataScope::ChildRecord => {
-                    // If we end up here, it would mean we're trying to assign to something like
-                    // a resource attribute or scope attribute from the value of some nested child
-                    // record like a metric data point. The planner shouldn't be creating plans like
-                    // this, but we'll reject it here if that's what has been passed as an argument
-                    return Err(Error::InvalidPipelineError {
-                        cause: "Cannot assign non-record attribute from non-signal record".into(),
-                        query_location: dest_query_location.cloned(),
-                    });
-                }
 
                 DataScope::Attribute(source_attrs_id, _, _)
                 | DataScope::AttributesAll(source_attrs_id) => {
@@ -2395,16 +2373,6 @@ fn validate_struct_col_assign_cardinality(
                 DataScope::StaticScalar => true,
                 // root (log/span/metric level) is always lower than resource or scope
                 DataScope::Record => false,
-                DataScope::ChildRecord => {
-                    // If we end up here, it would mean we're trying to assign to something like
-                    // a resource or scope field from the value of some nested child record like
-                    // a metric data point. The planner shouldn't be creating plans like this, but
-                    // we'll reject it here if that's what has been passed as an argument
-                    return Err(Error::InvalidPipelineError {
-                        cause: "Cannot assign struct column from non-signal record".into(),
-                        query_location: dest_query_location.cloned(),
-                    });
-                }
                 DataScope::Parent(source_parent) => match dest_struct_name {
                     consts::RESOURCE => {
                         matches!(source_parent, RootParentStruct::Resource)
