@@ -1220,14 +1220,7 @@ impl JoinExec for RecordAttrsToRecordJoin {
             .ids
             .as_ref()
             .ok_or_else(|| missing_column_err(consts::PARENT_ID))?;
-
-        // choose the correct ID column type; child record batches (such as metric data points)
-        // have a u32 ID column. by contrast non-child records (such as the root signal type) have
-        // a u16 ID column
-        let is_u32_ids = matches!(
-            left.data_scope.as_ref(),
-            DataScope::Attribute(AttributesIdentifier::Record, _, _)
-        );
+        let is_u32_ids = !matches!(left_parent_ids.data_type(), DataType::UInt16);
 
         if is_u32_ids {
             let right_lookup = U32IdJoinLookup::try_new_from_array(right_ids)?;
@@ -1424,14 +1417,7 @@ impl JoinExec for AttributeToSameAttributeJoin {
             .parent_ids
             .as_ref()
             .ok_or_else(|| missing_column_err(consts::PARENT_ID))?;
-
-        // choose the correct ID column type; child record batches (such as metric data points)
-        // have a u32 ID column. by contrast non-child records (such as the root signal type) have
-        // a u16 ID column
-        let is_u32_ids = matches!(
-            left.data_scope.as_ref(),
-            DataScope::Attribute(AttributesIdentifier::Record, _, _)
-        );
+        let is_u32_ids = !matches!(left_parent_ids.data_type(), DataType::UInt16);
 
         if is_u32_ids {
             let right_lookup = U32IdJoinLookup::try_new_from_array(right_parent_ids)?;

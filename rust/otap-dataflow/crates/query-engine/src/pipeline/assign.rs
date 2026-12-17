@@ -616,6 +616,7 @@ impl AssignPipelineStage {
     where
         u32: From<<T as ArrowPrimitiveType>::Native>,
     {
+        println!("coucou!");
         let mut parent_id_set = self.id_bitmap_pool.acquire();
         if let Some(id_col) = id_col {
             let id_col = id_col
@@ -706,6 +707,7 @@ impl AssignPipelineStage {
                     unreachable!("expected ColumnarResult::Array")
                 };
 
+                println!("gonna try some join stuff");
                 let left_join_input = &JoinInput::new_with_parent_ids(
                     ColumnarValue::Scalar(ScalarValue::Null), // empty placeholder,
                     Rc::clone(&self.dest_scopes[i]),
@@ -766,6 +768,7 @@ impl AssignPipelineStage {
 
         self.id_bitmap_pool.release(parent_id_set);
 
+        println!("coucou2");
         let new_attrs = upsert_attributes(&attrs_record_batch, &attrs_upserts)?;
         Ok(new_attrs)
     }
@@ -1014,6 +1017,7 @@ impl PipelineStage for AssignPipelineStage {
                     &otap_batch,
                     &EvalContext::new(session_context, exec_state),
                 )?;
+                println!("eval_result = {eval_result:?}");
                 eval_results.push(eval_result);
             }
 
