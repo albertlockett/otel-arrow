@@ -99,7 +99,6 @@ pub trait PipelineStage {
     async fn execute_on_attributes(
         &mut self,
         _attrs_record_batch: RecordBatch,
-        _otap_batch: &OtapArrowRecords,
         _session_context: &SessionContext,
         _config_options: &ConfigOptions,
         _task_context: Arc<TaskContext>,

@@ -16,8 +16,8 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, RecordBatch, RecordBatchOptions,
-    StringArray, StructArray, UInt8Array, UInt32Array,
+    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, NullArray, RecordBatch,
+    RecordBatchOptions, StringArray, StructArray, UInt8Array, UInt32Array,
 };
 use arrow::compute::filter_record_batch;
 use arrow::compute::kernels::cmp::eq;
@@ -69,9 +69,6 @@ pub(crate) struct EvalContext<'a> {
 
     /// Execution State. Contains extensions and batch metadata.
     exec_state: &'a ExecutionState,
-
-    /// Optional record batch to align values to (used for `evaluate_on_attrs_batch`).
-    record_batch_override: Option<&'a RecordBatch>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -80,21 +77,6 @@ impl<'a> EvalContext<'a> {
             data_point_type: None,
             session_context: session_ctx,
             exec_state,
-            record_batch_override: None,
-        }
-    }
-
-    /// Create a new eval context with a record batch override for attribute pipeline alignment.
-    pub(crate) fn new_with_record_override(
-        session_ctx: &'a SessionContext,
-        exec_state: &'a ExecutionState,
-        record_batch: &'a RecordBatch,
-    ) -> Self {
-        Self {
-            data_point_type: None,
-            session_context: session_ctx,
-            exec_state,
-            record_batch_override: Some(record_batch),
         }
     }
 
@@ -107,7 +89,6 @@ impl<'a> EvalContext<'a> {
             data_point_type: Some(data_point_type),
             session_context: session_ctx,
             exec_state,
-            record_batch_override: None,
         }
     }
 
@@ -138,10 +119,6 @@ impl<'a> EvalContext<'a> {
 
     pub fn state(&'a self) -> &'a ExecutionState {
         self.exec_state
-    }
-
-    pub fn session_context(&'a self) -> &'a SessionContext {
-        self.session_context
     }
 }
 
@@ -192,12 +169,11 @@ impl ScopedExpr {
     /// Used for nested attribute pipelines where the "root" is the attributes batch itself
     /// (e.g., `logs | apply attributes { set value = value + 2 }`).
     ///
-    /// Supports `Eval(DatafusionExpr)` and `JoinAndEval` nodes.
+    /// Supports `Eval(DatafusionExpr)` nodes only
     pub(crate) fn evaluate_on_attrs_batch(
         &mut self,
         attrs_record_batch: &RecordBatch,
         eval_ctx: &EvalContext<'_>,
-        otap_batch: &OtapArrowRecords,
     ) -> Result<ColumnarValue> {
         match self {
             Self::Eval {
@@ -223,183 +199,11 @@ impl ScopedExpr {
                     })),
                 }
             }
-            Self::JoinAndEval {
-                children,
-                eval,
-                missing_data,
-                short_circuit,
-                ..
-            } => {
-                // Create an eval context that aligns values to the attribute batch
-                // instead of the recording batch.
-                let attrs_eval_ctx = EvalContext::new_with_record_override(
-                    eval_ctx.session_context(),
-                    eval_ctx.state(),
-                    attrs_record_batch,
-                );
-
-                // Evaluate all children, resolving their scopes from OTAP records.
-                // The eval context ensures alignment to the attribute batch.
-                let mut child_results = Vec::with_capacity(children.len());
-
-                for child in children.iter_mut() {
-                    let result = match child.execute_as_value(otap_batch, &attrs_eval_ctx)? {
-                        Some(result) => result,
-                        None => match missing_data {
-                            MissingDataBehaviour::PropagateMissing => {
-                                return Ok(ColumnarValue::Scalar(ScalarValue::Null));
-                            }
-                            MissingDataBehaviour::Return(sv) => {
-                                return Ok(ColumnarValue::Scalar(sv.clone()));
-                            }
-                            MissingDataBehaviour::Project(_) => {
-                                return Ok(ColumnarValue::Scalar(ScalarValue::Null));
-                            }
-                        },
-                    };
-                    if let Some(strategy) = short_circuit
-                        && strategy.should_short_circuit(&result.scope, &result.values)
-                    {
-                        return Ok(strategy.value().values);
-                    }
-                    child_results.push(result);
-                }
-
-                // Evaluate the leaf expression on the joined batch.
-                // For single child, use its batch. For multiple children, join and evaluate.
-                let (joined_rb, joined_scope) = if child_results.len() == 1 {
-                    let sv = child_results.into_iter().next().expect("single child");
-                    let scope = sv.scope.clone();
-                    let rb = match eval_datafusion_expr_resolve_scope(&scope, otap_batch, eval_ctx)?
-                    {
-                        Some(rb) => rb,
-                        None => return Ok(ColumnarValue::Scalar(ScalarValue::Null)),
-                    };
-                    (rb, Rc::new(scope))
-                } else {
-                    let join_inputs: Vec<JoinInput> = child_results
-                        .into_iter()
-                        .map(|sv| scoped_value_to_join_input(sv, otap_batch))
-                        .collect::<Result<Vec<_>>>()?;
-                    if join_inputs.len() == 2 {
-                        join(&join_inputs[0], &join_inputs[1], otap_batch)?
-                    } else {
-                        multi_join(&join_inputs, otap_batch)?
-                    }
-                };
-
-                evaluate_leaf_on_batch(eval, &joined_rb, &joined_scope, eval_ctx)
-            }
             _ => Err(Error::InvalidPipelineError {
-                cause:
-                    "only Eval(DatafusionExpr) and JoinAndEval can be evaluated on a provided batch"
-                        .into(),
+                cause: "only Eval(DatafusionExpr) can be evaluated on a provided batch".into(),
                 query_location: None,
             }),
         }
-    }
-}
-
-/// Evaluate a `LeafEval::DatafusionExpr`'s expression on the provided `RecordBatch`.
-///
-/// Handles projection and AnyValue column splitting, then evaluates the
-/// DataFusion expression on the projected batch.
-fn evaluate_leaf_on_batch(
-    eval: &mut LeafEval,
-    batch: &RecordBatch,
-    result_scope: &DataScope,
-    eval_ctx: &EvalContext<'_>,
-) -> Result<ColumnarValue> {
-    let LeafEval::DatafusionExpr {
-        logical_expr,
-        physical_expr,
-        projection,
-        projection_opts,
-        eval_anyval_as_struct,
-        missing_data_passes,
-        ..
-    } = eval
-    else {
-        return Err(Error::ExecutionError {
-            cause: "JoinAndEval requires a DatafusionExpr leaf evaluation".into(),
-        });
-    };
-
-    let projected_rb = match projection.project_with_options(batch, projection_opts)? {
-        Some(projected) => projected,
-        None => {
-            return Ok(ColumnarValue::Scalar(if *missing_data_passes {
-                ScalarValue::Boolean(Some(true))
-            } else {
-                ScalarValue::Null
-            }));
-        }
-    };
-
-    let any_value_indices = find_any_value_columns(projected_rb.schema_ref());
-    let result_vals = if any_value_indices.is_empty() || *eval_anyval_as_struct {
-        evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?
-    } else {
-        evaluate_with_anyval_partitions(
-            logical_expr,
-            physical_expr,
-            projection_opts,
-            eval_ctx,
-            &projected_rb,
-            &any_value_indices,
-        )?
-    };
-
-    // if we evaluated the expression on a unit length record batch comprised of scalar result
-    // values, convert back into a scalar value
-    if *result_scope == DataScope::StaticScalar
-        && let ColumnarValue::Array(arr) = &result_vals
-        && arr.len() == 1
-    {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(arr, 0)?))
-    } else {
-        Ok(coerce_nulls_for_predicate(
-            result_vals,
-            *missing_data_passes,
-        ))
-    }
-}
-
-/// Resolve a DataScope to its corresponding RecordBatch from OTAP records.
-fn eval_datafusion_expr_resolve_scope(
-    scope: &DataScope,
-    otap_batch: &OtapArrowRecords,
-    eval_ctx: &EvalContext<'_>,
-) -> Result<Option<RecordBatch>> {
-    match scope {
-        DataScope::Record(RecordScope::Signal) | DataScope::RootParent(_) => {
-            Ok(otap_batch.root_record_batch().cloned())
-        }
-        DataScope::Record(RecordScope::Child(child)) => match child {
-            ChildRecordKind::DataPoint => {
-                if let Some(dp_type) = &eval_ctx.data_point_type {
-                    Ok(otap_batch.get(dp_type.payload_type()).cloned())
-                } else {
-                    Err(Error::ExecutionError {
-                        cause: format!(
-                            "Expr planned with source DataScope {scope:?} but no data_point_type in eval context",
-                        ),
-                    })
-                }
-            }
-        },
-        DataScope::Attribute(attrs_id, key, path) => {
-            let attrs_payload_type = resolve_attrs_payload_type(attrs_id, otap_batch, eval_ctx)?;
-            match otap_batch.get(attrs_payload_type) {
-                Some(rb) => project_attrs(rb, key.as_str(), path, true),
-                None => Ok(None),
-            }
-        }
-        DataScope::AttributesAll(attrs_id) => {
-            let attrs_payload_type = resolve_attrs_payload_type(attrs_id, otap_batch, eval_ctx)?;
-            Ok(otap_batch.get(attrs_payload_type).cloned())
-        }
-        DataScope::StaticScalar => Ok(None),
     }
 }
 
@@ -547,7 +351,7 @@ pub(super) fn eval_datafusion_expr_value(
 pub(super) fn join_and_eval_value(
     children: &mut [ScopedExpr],
     eval: &mut LeafEval,
-    _join_kind: &JoinKind,
+    join_kind: &JoinKind,
     missing_data: &MissingDataBehaviour,
     short_circuit: Option<&ShortCircuitStrategy>,
     otap_batch: &OtapArrowRecords,
@@ -1574,38 +1378,12 @@ fn align_value_to_record_v2(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> ScopedValue {
-    // When evaluating on the attribute batch (record_batch_override is set),
-    // attribute-scoped values are already aligned to that batch - pass through.
-    // Scalar values need to be broadcast to the batch length.
-    if let Some(attrs_rb) = eval_ctx.record_batch_override {
-        return match &value.scope {
-            // Attribute-scoped values are already aligned to the attribute batch.
-            DataScope::Attribute(..) | DataScope::AttributesAll(..) => value,
-            // Static scalars need to be broadcast to the attribute batch length.
-            DataScope::StaticScalar => {
-                let len = attrs_rb.num_rows();
-                let array = match value.values.to_array(len) {
-                    Ok(arr) => arr,
-                    Err(_) => Arc::new(arrow::array::NullArray::new(len)),
-                };
-                ScopedValue::new(ColumnarValue::Array(array), value.scope, attrs_rb)
-            }
-            // Record/root-scoped values need alignment to the attribute batch.
-            // Fall through to standard alignment.
-            DataScope::Record(_) | DataScope::RootParent(_) => {
-                align_value_to_record(value, RecordScope::Signal, attrs_rb, otap_batch).unwrap()
-            }
-        };
-    }
-
-    // Standard (non-override) alignment path.
-    let (record_rb, record_scope) = if let Some(dp_type) = &eval_ctx.data_point_type {
-        (
+    let (record_rb, record_scope) = match eval_ctx.data_point_type {
+        Some(dp_type) => (
             otap_batch.get(dp_type.payload_type()),
             RecordScope::Child(ChildRecordKind::DataPoint),
-        )
-    } else {
-        (otap_batch.root_record_batch(), RecordScope::Signal)
+        ),
+        None => (otap_batch.root_record_batch(), RecordScope::Signal),
     };
     align_value_to_record(value, record_scope, record_rb.unwrap(), otap_batch).unwrap()
 }
@@ -1642,16 +1420,6 @@ pub(crate) fn align_value_to_record(
             cause: format!("unexpected join result - expected column {result_col_name}"),
         })?
         .clone();
-
-    // If the result column is shorter than the target batch (e.g., scalar broadcast),
-    // repeat the column to match the target batch size.
-    let col = if col.len() < record_rb.num_rows() && col.len() > 0 {
-        // Use arrow::compute::take to repeat the scalar value for each target row
-        let indices = UInt32Array::from_iter_values(0..record_rb.num_rows() as u32);
-        arrow::compute::take(&col, &indices, None)?
-    } else {
-        col
-    };
 
     debug_assert!(matches!(
         result_scope.as_ref(),
