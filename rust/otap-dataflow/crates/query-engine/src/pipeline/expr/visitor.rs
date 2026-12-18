@@ -8,7 +8,9 @@
 
 #![allow(dead_code)]
 
+use datafusion::common::tree_node::{TreeNode, Transformed};
 use datafusion::logical_expr::{Expr, lit};
+use datafusion::scalar::ScalarValue;
 
 use super::{DataScope, LeafEval, ScopedExpr};
 
@@ -82,6 +84,60 @@ fn build_empty_eval() -> LeafEval {
 /// plain `Eval` node with `StaticScalar` scope.
 pub(crate) struct FoldLiterals;
 
+impl FoldLiterals {
+    /// Collect all arg_N indices referenced by the eval expression.
+    fn collect_arg_indices(eval: &LeafEval) -> std::collections::HashSet<usize> {
+        let mut indices = std::collections::HashSet::new();
+        if let LeafEval::DatafusionExpr { logical_expr, .. } = eval {
+            let _ = logical_expr.apply(|expr| {
+                if let Expr::Column(col) = expr {
+                    if let Some(idx) = Self::parse_arg_index(&col.name) {
+                        let _ = indices.insert(idx);
+                    }
+                }
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            });
+        }
+        indices
+    }
+
+    /// Remap arg_N column references in the eval expression according to the mapping.
+    ///
+    /// `mapping[old_idx]` is the new index for child at old position `old_idx`,
+    /// or `None` if that child was folded away.
+    fn remap_eval_args(eval: &mut LeafEval, mapping: &[Option<usize>]) {
+        if let LeafEval::DatafusionExpr { logical_expr, .. } = eval {
+            let old_expr =
+                std::mem::replace(logical_expr, Expr::Literal(ScalarValue::Boolean(None), None));
+            let result = old_expr.transform(|expr| {
+                if let Expr::Column(col) = &expr {
+                    if let Some(old_idx) = Self::parse_arg_index(&col.name) {
+                        if let Some(new_idx) = mapping.get(old_idx).and_then(|m| *m) {
+                            let new_name = format!("arg_{new_idx}");
+                            if new_name != col.name {
+                                let new_col = Expr::Column(
+                                    datafusion::common::Column::from_name(&new_name),
+                                );
+                                return Ok(Transformed::yes(new_col));
+                            }
+                        }
+                    }
+                }
+                Ok(Transformed::no(expr))
+            });
+            if let Ok(Transformed { data, .. }) = result {
+                *logical_expr = data;
+            }
+        }
+    }
+
+    /// Parse the index from an `arg_N` column name, or None if not a match.
+    fn parse_arg_index(name: &str) -> Option<usize> {
+        name.strip_prefix("arg_")
+            .and_then(|s| s.parse::<usize>().ok())
+    }
+}
+
 impl ScopedExprVisitor for FoldLiterals {
     fn visit(&mut self, node: &mut ScopedExpr) {
         let ScopedExpr::JoinAndEval {
@@ -95,9 +151,42 @@ impl ScopedExprVisitor for FoldLiterals {
             return;
         };
 
+        // Collect arg_N indices referenced by the eval expression.
+        let referenced_args = Self::collect_arg_indices(eval);
+
+        // Identify literal children that are NOT referenced by the eval.
+        // Only fold literal children that are not referenced by the eval expression.
+        let mut any_folded = false;
+
+        // Build full old_idx -> new_idx mapping (None for folded children).
+        let mut new_idx = 0usize;
+        let mut mapping = Vec::with_capacity(children.len());
+        for child in children.iter() {
+            if is_literal_expr(child) && !referenced_args.contains(&new_idx) {
+                // Fold this literal child: it's not referenced by eval.
+                mapping.push(None);
+                any_folded = true;
+            } else {
+                mapping.push(Some(new_idx));
+                new_idx += 1;
+            }
+        }
+
+        // If nothing was folded, no need to modify.
+        if !any_folded {
+            return;
+        }
+
+        // Drain children, keeping only non-folded ones.
+        let mut drain_idx = 0usize;
         let non_literal_children: Vec<_> = children
             .drain(..)
-            .filter(|child| !is_literal_expr(child))
+            .filter(|child| {
+                let is_folded_literal =
+                    is_literal_expr(child) && !referenced_args.contains(&drain_idx);
+                drain_idx += 1;
+                !is_folded_literal
+            })
             .collect();
 
         if non_literal_children.is_empty() {
@@ -107,6 +196,8 @@ impl ScopedExprVisitor for FoldLiterals {
                 eval: std::mem::replace(eval, build_empty_eval()),
             };
         } else {
+            // Remap arg_N column indices in the eval expression.
+            Self::remap_eval_args(eval, &mapping);
             *children = non_literal_children;
         }
     }
@@ -303,5 +394,77 @@ mod test {
         // The eval is just col("x") which is a column reference; the result
         // scope should be StaticScalar since no children remain.
         assert_eq!(result.scope, DataScope::StaticScalar);
+    }
+
+    /// Scenario: FoldLiterals skips literal children that are referenced by the eval
+    /// expression. This prevents breaking comparison/filter expressions where the
+    /// literal provides an input value (e.g. CompareFunc(arg_0, arg_1) where arg_1=5).
+    /// Guarantees: when a literal child is referenced by the eval via arg_N, it is
+    /// preserved in the children list unchanged.
+    #[test]
+    fn test_fold_literals_skips_referenced_literal_children() {
+        // Literal child at index 1 is referenced by eval via arg_1.
+        let literal_child = root_eval(lit(5i64));
+        let column_child = root_eval(col("value"));
+
+        let mut tree = ScopedExpr::JoinAndEval {
+            children: vec![column_child, literal_child],
+            join_kind: JoinKind::Outer,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+            eval: LeafEval::new_df_expr(
+                Expr::Column(datafusion::common::Column::from_name("arg_0"))
+                    .eq(Expr::Column(datafusion::common::Column::from_name("arg_1"))),
+                false,
+            )
+            .unwrap(),
+        };
+
+        visit_scoped_expr(&mut FoldLiterals, &mut tree);
+
+        // Both children should be preserved because arg_1 is referenced by eval.
+        match &tree {
+            ScopedExpr::JoinAndEval { children, .. } => {
+                assert_eq!(
+                    children.len(),
+                    2,
+                    "literal child referenced by eval should not be folded"
+                );
+            }
+            other => panic!("expected JoinAndEval, got {other:?}"),
+        }
+    }
+
+    /// Scenario: FoldLiterals folds literal children that are NOT referenced by the eval.
+    /// Guarantees: when a literal child is not referenced by the eval expression via
+    /// arg_N, it is removed from the children list.
+    #[test]
+    fn test_fold_literals_folds_unreferenced_literal_children() {
+        // Literal child at index 1 is NOT referenced by eval (eval only uses col("a")).
+        let literal_child = root_eval(lit(5i64));
+        let column_child = root_eval(col("a"));
+
+        let mut tree = ScopedExpr::JoinAndEval {
+            children: vec![column_child, literal_child],
+            join_kind: JoinKind::Outer,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+            // Eval only references col("a"), not arg_1.
+            eval: LeafEval::new_df_expr(
+                Expr::Column(datafusion::common::Column::from_name("a")),
+                false,
+            )
+            .unwrap(),
+        };
+
+        visit_scoped_expr(&mut FoldLiterals, &mut tree);
+
+        // Only the non-literal child should remain.
+        match &tree {
+            ScopedExpr::JoinAndEval { children, .. } => {
+                assert_eq!(children.len(), 1, "unreferenced literal should be folded");
+            }
+            other => panic!("expected JoinAndEval, got {other:?}"),
+        }
     }
 }

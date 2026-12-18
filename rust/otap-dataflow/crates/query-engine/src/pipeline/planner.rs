@@ -35,6 +35,7 @@ use crate::pipeline::attributes::AttributeTransformPipelineStage;
 use crate::pipeline::conditional::{ConditionalPipelineStage, ConditionalPipelineStageBranch};
 use crate::pipeline::expr::planner::ExprPlanner;
 use crate::pipeline::expr::types::MetricDataPointType;
+use crate::pipeline::expr::visitor::{FoldLiterals, visit_scoped_expr};
 use crate::pipeline::expr::{DataScope, ScopedExpr};
 use crate::pipeline::filter::FilterPipelineStage;
 use crate::pipeline::fork::{ForkPipelineStage, ForkPipelineStageBranch};
@@ -523,7 +524,8 @@ impl<'a> PipelinePlanner<'a> {
             self.node_bindings,
         );
 
-        let scoped_op = planner.plan_logical(logical_expr, functions)?;
+        let mut scoped_op = planner.plan_logical(logical_expr, functions)?;
+        visit_scoped_expr(&mut FoldLiterals, &mut scoped_op);
         let filter_stage = FilterPipelineStage::new(scoped_op);
 
         Ok(vec![Box::new(filter_stage)])
@@ -1086,12 +1088,14 @@ impl<'a> PipelinePlanner<'a> {
             }
 
             // create new assignment argument
+            let mut source = scoped_planner.plan_scalar(set_expr.get_source(), functions)?;
+            visit_scoped_expr(&mut FoldLiterals, &mut source.expr);
             let assignment = Assignment {
                 dest_column: ColumnAccessor::try_from_value_accessor(
                     dest.get_value_accessor(),
                     &self.record_type,
                 )?,
-                source: scoped_planner.plan_scalar(set_expr.get_source(), functions)?,
+                source,
                 dest_query_location: Some(dest.get_query_location()),
             };
 
