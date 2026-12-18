@@ -8,6 +8,7 @@
 
 #![allow(dead_code)]
 
+use crate::pipeline::project::Projection;
 use datafusion::common::tree_node::{TreeNode, Transformed};
 use datafusion::logical_expr::{Expr, lit};
 use datafusion::scalar::ScalarValue;
@@ -85,41 +86,42 @@ fn build_empty_eval() -> LeafEval {
 pub(crate) struct FoldLiterals;
 
 impl FoldLiterals {
-    /// Collect all arg_N indices referenced by the eval expression.
-    fn collect_arg_indices(eval: &LeafEval) -> std::collections::HashSet<usize> {
-        let mut indices = std::collections::HashSet::new();
-        if let LeafEval::DatafusionExpr { logical_expr, .. } = eval {
-            let _ = logical_expr.apply(|expr| {
-                if let Expr::Column(col) = expr {
-                    if let Some(idx) = Self::parse_arg_index(&col.name) {
-                        let _ = indices.insert(idx);
-                    }
-                }
-                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
-            });
+    /// Extract the scalar value from a literal Eval child, or None if not a literal.
+    fn extract_scalar(child: &ScopedExpr) -> Option<ScalarValue> {
+        if let ScopedExpr::Eval {
+            eval: LeafEval::DatafusionExpr { logical_expr, .. },
+            ..
+        } = child {
+            if let Expr::Literal(scalar, _) = logical_expr {
+                return Some(scalar.clone());
+            }
         }
-        indices
+        None
     }
 
-    /// Remap arg_N column references in the eval expression according to the mapping.
+    /// Replace arg_N column references in the eval expression.
     ///
-    /// `mapping[old_idx]` is the new index for child at old position `old_idx`,
-    /// or `None` if that child was folded away.
-    fn remap_eval_args(eval: &mut LeafEval, mapping: &[Option<usize>]) {
-        if let LeafEval::DatafusionExpr { logical_expr, .. } = eval {
+    /// `replacements[old_idx]` is what `arg_old_idx` should become:
+    /// - a literal value for folded literal children
+    /// - a remapped `arg_new_idx` column for remaining non-literal children
+    ///
+    /// Also rebuilds the projection and clears the cached physical expression
+    /// so they stay in sync with the rewritten expression.
+    fn transform_eval_args(eval: &mut LeafEval, replacements: &[Expr]) {
+        if let LeafEval::DatafusionExpr {
+            logical_expr,
+            physical_expr,
+            projection,
+            ..
+        } = eval
+        {
             let old_expr =
                 std::mem::replace(logical_expr, Expr::Literal(ScalarValue::Boolean(None), None));
             let result = old_expr.transform(|expr| {
                 if let Expr::Column(col) = &expr {
                     if let Some(old_idx) = Self::parse_arg_index(&col.name) {
-                        if let Some(new_idx) = mapping.get(old_idx).and_then(|m| *m) {
-                            let new_name = format!("arg_{new_idx}");
-                            if new_name != col.name {
-                                let new_col = Expr::Column(
-                                    datafusion::common::Column::from_name(&new_name),
-                                );
-                                return Ok(Transformed::yes(new_col));
-                            }
+                        if let Some(replacement) = replacements.get(old_idx) {
+                            return Ok(Transformed::yes(replacement.clone()));
                         }
                     }
                 }
@@ -128,6 +130,13 @@ impl FoldLiterals {
             if let Ok(Transformed { data, .. }) = result {
                 *logical_expr = data;
             }
+
+            // Clear stale cached physical expression.
+            *physical_expr = None;
+
+            // Rebuild projection from the rewritten expression.
+            *projection = Projection::try_new(logical_expr)
+                .expect("failed to rebuild projection after literal folding");
         }
     }
 
@@ -151,55 +160,49 @@ impl ScopedExprVisitor for FoldLiterals {
             return;
         };
 
-        // Collect arg_N indices referenced by the eval expression.
-        let referenced_args = Self::collect_arg_indices(eval);
-
-        // Identify literal children that are NOT referenced by the eval.
-        // Only fold literal children that are not referenced by the eval expression.
-        let mut any_folded = false;
-
-        // Build full old_idx -> new_idx mapping (None for folded children).
+        // Build replacement expressions for each arg_N.
+        // Literal children: replaced with lit(scalar_value).
+        // Non-literal children: replaced with remapped arg_N column.
+        let mut fold_flags: Vec<bool> = Vec::with_capacity(children.len());
+        let mut replacements: Vec<Expr> = Vec::with_capacity(children.len());
         let mut new_idx = 0usize;
-        let mut mapping = Vec::with_capacity(children.len());
+
         for child in children.iter() {
-            if is_literal_expr(child) && !referenced_args.contains(&new_idx) {
-                // Fold this literal child: it's not referenced by eval.
-                mapping.push(None);
-                any_folded = true;
+            if let Some(scalar) = Self::extract_scalar(child) {
+                fold_flags.push(true);
+                replacements.push(Expr::Literal(scalar.clone(), None));
             } else {
-                mapping.push(Some(new_idx));
+                fold_flags.push(false);
+                replacements.push(Expr::Column(
+                    datafusion::common::Column::from_name(&format!("arg_{new_idx}")),
+                ));
                 new_idx += 1;
             }
         }
 
         // If nothing was folded, no need to modify.
-        if !any_folded {
+        if !fold_flags.iter().any(|&f| f) {
             return;
         }
 
-        // Drain children, keeping only non-folded ones.
-        let mut drain_idx = 0usize;
-        let non_literal_children: Vec<_> = children
-            .drain(..)
-            .filter(|child| {
-                let is_folded_literal =
-                    is_literal_expr(child) && !referenced_args.contains(&drain_idx);
-                drain_idx += 1;
-                !is_folded_literal
-            })
-            .collect();
-
-        if non_literal_children.is_empty() {
-            // All children were literals -- convert to plain Eval.
+        // If ALL children are folded, convert to a plain Eval.
+        if fold_flags.iter().all(|&f| f) {
             *node = ScopedExpr::Eval {
                 scope: DataScope::StaticScalar,
                 eval: std::mem::replace(eval, build_empty_eval()),
             };
-        } else {
-            // Remap arg_N column indices in the eval expression.
-            Self::remap_eval_args(eval, &mapping);
-            *children = non_literal_children;
+            return;
         }
+
+        // Replace arg_N references in the eval with the computed replacements.
+        Self::transform_eval_args(eval, &replacements);
+
+        // Drain folded children.
+        *children = children
+            .drain(..)
+            .zip(fold_flags.into_iter())
+            .filter_map(|(child, folded)| if !folded { Some(child) } else { None })
+            .collect();
     }
 }
 
@@ -208,6 +211,7 @@ mod test {
     use std::ops::Add;
 
     use datafusion::logical_expr::{Expr, col, lit};
+    use datafusion::scalar::ScalarValue;
     use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
     use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogRecord;
     use otel_arrow_dfe_pdata::testing::round_trip::{otlp_to_otap, to_logs_data};
@@ -396,13 +400,13 @@ mod test {
         assert_eq!(result.scope, DataScope::StaticScalar);
     }
 
-    /// Scenario: FoldLiterals skips literal children that are referenced by the eval
-    /// expression. This prevents breaking comparison/filter expressions where the
-    /// literal provides an input value (e.g. CompareFunc(arg_0, arg_1) where arg_1=5).
+    /// Scenario: FoldLiterals folds literal children that ARE referenced by the eval
+    /// expression by inlining their scalar value. For example, CompareFunc(arg_0, arg_1)
+    /// where arg_1=5 becomes col("arg_0").eq(lit(5)) with the literal child removed.
     /// Guarantees: when a literal child is referenced by the eval via arg_N, it is
-    /// preserved in the children list unchanged.
+    /// folded and the arg_N reference is replaced with the literal value in the eval.
     #[test]
-    fn test_fold_literals_skips_referenced_literal_children() {
+    fn test_fold_literals_folds_referenced_literal_children() {
         // Literal child at index 1 is referenced by eval via arg_1.
         let literal_child = root_eval(lit(5i64));
         let column_child = root_eval(col("value"));
@@ -422,14 +426,33 @@ mod test {
 
         visit_scoped_expr(&mut FoldLiterals, &mut tree);
 
-        // Both children should be preserved because arg_1 is referenced by eval.
+        // The literal child should be folded: only the column child remains.
         match &tree {
-            ScopedExpr::JoinAndEval { children, .. } => {
+            ScopedExpr::JoinAndEval { children, eval, .. } => {
                 assert_eq!(
                     children.len(),
-                    2,
-                    "literal child referenced by eval should not be folded"
+                    1,
+                    "literal child should be folded even when referenced"
                 );
+                // The eval should have arg_1 replaced with lit(5).
+                if let LeafEval::DatafusionExpr { logical_expr, .. } = eval {
+                    if let Expr::BinaryExpr(bin) = logical_expr {
+                        let left_expr = bin.left.as_ref();
+                        let right_expr = bin.right.as_ref();
+                        assert!(
+                            matches!(left_expr, Expr::Column(c) if c.name == "arg_0"),
+                            "left should be arg_0, got {left_expr:?}"
+                        );
+                        assert!(
+                            matches!(right_expr, Expr::Literal(sv, _) if matches!(sv, ScalarValue::Int64(Some(5)))),
+                            "right should be lit(5), got {right_expr:?}"
+                        );
+                    } else {
+                        panic!("expected BinaryExpr, got {logical_expr:?}");
+                    }
+                } else {
+                    panic!("expected DatafusionExpr eval");
+                }
             }
             other => panic!("expected JoinAndEval, got {other:?}"),
         }

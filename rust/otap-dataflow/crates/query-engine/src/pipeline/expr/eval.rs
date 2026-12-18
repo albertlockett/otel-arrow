@@ -402,6 +402,7 @@ pub(super) fn join_and_eval_value(
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
 ) -> Result<Option<ScopedValue>> {
+    println!("---------- Join eval happening ----------");
     // evaluate all children
     let num_children = children.len();
     let mut child_results = Vec::with_capacity(num_children);
@@ -468,6 +469,12 @@ pub(super) fn join_and_eval_value(
     arrow::util::pretty::print_batches(&[joined_rb.clone()]).unwrap();
     println!("projection_opts = {projection_opts:#?}");
 
+    println!("logical expr = {logical_expr:#?}");
+    let ll = logical_expr.human_display();
+    println!("ll = {ll}");
+
+    println!("projection = {projection:?}");
+
     // project the joined batch
     let projected_rb = match projection.project_with_options(&joined_rb, projection_opts)? {
         Some(projected) => projected,
@@ -509,6 +516,7 @@ pub(super) fn join_and_eval_value(
         &joined_rb,
     );
 
+    println!("result = {result:?}");
     Ok(Some(result))
 }
 

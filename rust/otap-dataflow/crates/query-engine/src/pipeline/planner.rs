@@ -525,7 +525,9 @@ impl<'a> PipelinePlanner<'a> {
         );
 
         let mut scoped_op = planner.plan_logical(logical_expr, functions)?;
+        println!("scoped_op before = {scoped_op:#?}");
         visit_scoped_expr(&mut FoldLiterals, &mut scoped_op);
+        println!("scoped_op after = {scoped_op:#?}");
         let filter_stage = FilterPipelineStage::new(scoped_op);
 
         Ok(vec![Box::new(filter_stage)])
