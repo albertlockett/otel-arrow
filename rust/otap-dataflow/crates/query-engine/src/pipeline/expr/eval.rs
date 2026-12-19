@@ -22,6 +22,7 @@ use arrow::array::{
 use arrow::compute::filter_record_batch;
 use arrow::compute::kernels::cmp::eq;
 use arrow::datatypes::{DataType, Field, Fields, Schema, UInt8Type, UInt16Type, UInt32Type};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::DFSchema;
 use datafusion::logical_expr::{ColumnarValue, Expr};
 use datafusion::physical_expr::{PhysicalExprRef, create_physical_expr};
@@ -368,11 +369,23 @@ pub(super) fn eval_datafusion_expr_value(
                 )?
             };
 
-            let result = ScopedValue::new(
-                coerce_nulls_for_predicate(result_vals, *missing_data_passes),
-                scope.clone(),
-                &source_rb,
-            );
+            // Derive scope from the result's shape for folded Eval nodes.
+            // Only applies when the expression has no column references —
+            // these are Eval nodes that were folded from JoinAndEval by the
+            // visitor. For non-folded Eval nodes the declared scope is correct.
+            let coerced_vals = coerce_nulls_for_predicate(result_vals, *missing_data_passes);
+            let derived_scope = derive_scope_from_value(&coerced_vals, source_rb.as_ref(), logical_expr)
+                .unwrap_or_else(|| scope.clone());
+
+            let result = match derived_scope {
+                DataScope::StaticScalar => ScopedValue {
+                    values: coerced_vals,
+                    scope: derived_scope,
+                    ids: None,
+                    parent_ids: None,
+                },
+                _ => ScopedValue::new(coerced_vals, derived_scope, &source_rb),
+            };
 
             Ok(Some(result))
         }
@@ -518,6 +531,74 @@ pub(super) fn join_and_eval_value(
 
     println!("result = {result:?}");
     Ok(Some(result))
+}
+
+/// Derive the scope of a [`ScopedValue`] from its result shape.
+///
+/// Only applies when the expression has no column references — i.e., it was
+/// folded from a `JoinAndEval` whose children were all `StaticScalar` `Eval`
+/// nodes. For expressions that reference columns, the node's declared scope is
+/// already correct and must not be overwritten.
+///
+/// Rules:
+/// - Scalar result → `StaticScalar`
+/// - Array, len=1, input batch len=1 → `Record` (per-row, only 1 row)
+/// - Array, len=1, input batch len>1 → `StaticScalar` (broadcast)
+/// - Array, len≠1 → `Record` (per-row)
+fn derive_scope_from_value(
+    result_vals: &ColumnarValue,
+    input_batch: &RecordBatch,
+    logical_expr: &Expr,
+) -> Option<DataScope> {
+    // Only derive scope for expressions that have no column references.
+    // Folded Eval nodes (from JoinAndEval → Eval) have all arg_N refs inlined,
+    // so they contain no Column nodes. Non-folded Eval nodes reference columns
+    // directly, and their declared scope is already correct.
+    let mut counter = ColumnRefCounter::new();
+    let _ = logical_expr.clone().rewrite(&mut counter);
+    if counter.count > 0 {
+        return None;
+    }
+
+    let scope = match result_vals {
+        ColumnarValue::Scalar(_) => DataScope::StaticScalar,
+        ColumnarValue::Array(arr) => {
+            if arr.len() == 1 {
+                if input_batch.num_rows() == 1 {
+                    DataScope::Record
+                } else {
+                    DataScope::StaticScalar
+                }
+            } else {
+                DataScope::Record
+            }
+        }
+    };
+    Some(scope)
+}
+
+/// A `TreeNodeRewriter` that counts `Expr::Column` references.
+struct ColumnRefCounter {
+    count: usize,
+}
+
+impl ColumnRefCounter {
+    fn new() -> Self {
+        Self { count: 0 }
+    }
+}
+
+use datafusion::common::{Result as DataFusionResult, tree_node::TreeNodeRewriter};
+
+impl TreeNodeRewriter for ColumnRefCounter {
+    type Node = Expr;
+
+    fn f_up(&mut self, node: Expr) -> DataFusionResult<Transformed<Expr>> {
+        if matches!(node, Expr::Column(_)) {
+            self.count += 1;
+        }
+        Ok(Transformed::no(node))
+    }
 }
 
 fn coerce_nulls_for_predicate(

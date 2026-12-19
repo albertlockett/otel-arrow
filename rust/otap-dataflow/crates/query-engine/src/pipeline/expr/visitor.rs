@@ -251,8 +251,11 @@ impl ScopedExprVisitor for FoldLiterals {
         // - None foldable: nothing to do.
         let all_foldable = children.is_empty() || fold_flags.iter().all(|&f| f);
         if all_foldable {
+            // Use Record as the placeholder scope. The actual scope is derived
+            // at eval time from the result's shape (scalar vs array, and array
+            // length vs input batch size).
             *node = ScopedExpr::Eval {
-                scope: DataScope::StaticScalar,
+                scope: DataScope::Record,
                 eval: std::mem::replace(eval, build_empty_eval()),
             };
             return;
@@ -387,7 +390,8 @@ mod test {
 
     /// Scenario: FoldLiterals converts a JoinAndEval to an Eval when all children are literals.
     /// Guarantees: when all children are literal Eval nodes, the JoinAndEval is replaced
-    /// with a plain Eval node carrying the same eval expression and StaticScalar scope.
+    /// with a plain Eval node carrying the same eval expression and Record scope.
+    /// (The actual scope is derived at eval time from the result's shape.)
     #[test]
     fn test_fold_literals_all_literals_to_eval() {
         let left = root_eval(lit(42i32));
@@ -406,7 +410,7 @@ mod test {
         assert!(matches!(
             tree,
             ScopedExpr::Eval {
-                scope: DataScope::StaticScalar,
+                scope: DataScope::Record,
                 ..
             }
         ));
@@ -467,7 +471,7 @@ mod test {
         assert!(matches!(
             tree,
             ScopedExpr::Eval {
-                scope: DataScope::StaticScalar,
+                scope: DataScope::Record,
                 ..
             }
         ));
@@ -660,10 +664,11 @@ mod test {
         visit_scoped_expr(&mut FoldLiterals, &mut tree);
 
         // After folding all children are StaticScalar -> converted to plain Eval
+        // with Record scope (actual scope derived at eval time from result shape).
         assert!(matches!(
             tree,
             ScopedExpr::Eval {
-                scope: DataScope::StaticScalar,
+                scope: DataScope::Record,
                 eval: LeafEval::DatafusionExpr { logical_expr, .. }
             }
             if matches!(logical_expr, Expr::ScalarFunction(_))
@@ -752,11 +757,11 @@ mod test {
 
         visit_scoped_expr(&mut FoldLiterals, &mut tree);
 
-        // Zero children -> all folded -> converted to plain Eval.
+        // Zero children -> all folded -> converted to plain Eval with Record scope.
         assert!(matches!(
             tree,
             ScopedExpr::Eval {
-                scope: DataScope::StaticScalar,
+                scope: DataScope::Record,
                 eval: LeafEval::DatafusionExpr {
                     logical_expr: Expr::Literal(_, _),
                     ..
