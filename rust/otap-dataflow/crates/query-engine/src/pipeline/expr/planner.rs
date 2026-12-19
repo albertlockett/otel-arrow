@@ -1075,8 +1075,8 @@ impl<'a> ExprPlanner<'a> {
     ///
     /// For column references: produces `col.is_null()`
     /// For struct columns: produces `col(struct).field(name).is_null()`
-    /// For attributes: produces `BitmapNot` of a simple key-existence check e.g. if the
-    /// attribute key doesn't exist, it "is null"
+    /// For attributes: returns `None` so the comparison falls through to
+    /// `plan_comparison`, which handles it via the `CompareFunc` UDF.
     /// For batch-eval scalars (e.g. metadata access functions): broadcasts the scalar to the
     /// record length then produces `is_null()` over the resulting column
     fn plan_null_comparison(
@@ -1112,38 +1112,17 @@ impl<'a> ExprPlanner<'a> {
                             )?,
                         }))
                     }
-                    ColumnAccessor::Attributes(attrs_id, key) => {
+                    ColumnAccessor::Attributes(_attrs_id, _key) => {
                         // attribute == null means the attribute key does not exist.
-                        // This is expressed as NOT(key_exists), where key_exists is
-                        // an Eval in the attribute scope that simply checks for row
-                        // existence (any matching key row -> exists).
-                        //
-                        // In the ScopedExpr model: if the key doesn't match any rows,
-                        // execute_as_id_mask returns IdMask::None. So:
-                        //   key_exists -> IdMask::Some(matching_parent_ids)
-                        //   NOT(key_exists) -> IdMask::NotSome(matching_parent_ids)
-                        //
-                        // We use a trivial "true" predicate in the attribute scope to
-                        // check for key existence (key filtering is done at the scope level).
-                        Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
-                            scope: DataScope::Attribute(attrs_id, key, Vec::new()),
-                            eval: LeafEval::new_df_expr_with_key_case(
-                                lit(true),
-                                false,
-                                self.attr_key_case_sensitive,
-                            )?,
-                        }))))
+                        // We return None here so this falls through to plan_comparison,
+                        // which handles it via the CompareFunc UDF (compare_anyvalue_with_null).
+                        Ok(None)
                     }
-                    // Unresolved paths and null leaves are omitted during projection.
-                    ColumnAccessor::NestedAttribute(attrs_id, key, path) => {
-                        Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
-                            scope: DataScope::Attribute(attrs_id, key, path),
-                            eval: LeafEval::new_df_expr_with_key_case(
-                                lit(true),
-                                false,
-                                self.attr_key_case_sensitive,
-                            )?,
-                        }))))
+                    ColumnAccessor::NestedAttribute(_attrs_id, _key, _path) => {
+                        // nested attribute == null means the key or nested path does not exist.
+                        // We return None here so this falls through to plan_comparison,
+                        // which handles it via the CompareFunc UDF (compare_anyvalue_with_null).
+                        Ok(None)
                     }
                 };
             }

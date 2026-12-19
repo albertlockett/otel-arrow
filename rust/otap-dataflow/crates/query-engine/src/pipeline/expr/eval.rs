@@ -22,8 +22,8 @@ use arrow::array::{
 use arrow::compute::filter_record_batch;
 use arrow::compute::kernels::cmp::eq;
 use arrow::datatypes::{DataType, Field, Fields, Schema, UInt8Type, UInt16Type, UInt32Type};
-use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::{ColumnarValue, Expr};
 use datafusion::physical_expr::{PhysicalExprRef, create_physical_expr};
 use datafusion::prelude::SessionContext;
@@ -376,12 +376,9 @@ pub(super) fn eval_datafusion_expr_value(
             // so we must not override it.
             let coerced_vals = coerce_nulls_for_predicate(result_vals, *missing_data_passes);
 
-            // TODO: this next line breaks things like attributes["x"] == null because it gets
-            // planned as BitmapNot(Literal(true)) and it expects to receive attribute IDs 
-            // associate with some certain set of attributes having key == "x". Not sure what to do
-            // about this yet
-            let derived_scope = derive_scope_from_value(&coerced_vals, source_rb.as_ref(), logical_expr)
-                .unwrap_or_else(|| scope.clone());
+            let derived_scope =
+                derive_scope_from_value(&coerced_vals, source_rb.as_ref(), logical_expr)
+                    .unwrap_or_else(|| scope.clone());
             // let derived_scope = match scope {
             //     DataScope::Record => derive_scope_from_value(&coerced_vals, source_rb.as_ref(), logical_expr)
             //         .unwrap_or_else(|| scope.clone()),
