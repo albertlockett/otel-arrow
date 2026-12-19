@@ -370,12 +370,23 @@ pub(super) fn eval_datafusion_expr_value(
             };
 
             // Derive scope from the result's shape for folded Eval nodes.
-            // Only applies when the expression has no column references —
-            // these are Eval nodes that were folded from JoinAndEval by the
-            // visitor. For non-folded Eval nodes the declared scope is correct.
+            // Only applies when the declared scope is Record (from visitor-folded
+            // JoinAndEval → Eval). For Attribute/Parent scopes the declared scope
+            // carries semantics that downstream nodes (e.g. BitmapNot) depend on,
+            // so we must not override it.
             let coerced_vals = coerce_nulls_for_predicate(result_vals, *missing_data_passes);
+
+            // TODO: this next line breaks things like attributes["x"] == null because it gets
+            // planned as BitmapNot(Literal(true)) and it expects to receive attribute IDs 
+            // associate with some certain set of attributes having key == "x". Not sure what to do
+            // about this yet
             let derived_scope = derive_scope_from_value(&coerced_vals, source_rb.as_ref(), logical_expr)
                 .unwrap_or_else(|| scope.clone());
+            // let derived_scope = match scope {
+            //     DataScope::Record => derive_scope_from_value(&coerced_vals, source_rb.as_ref(), logical_expr)
+            //         .unwrap_or_else(|| scope.clone()),
+            //     _ => scope.clone(),  // don't override Attribute/Parent scopes
+            // };
 
             let result = match derived_scope {
                 DataScope::StaticScalar => ScopedValue {
