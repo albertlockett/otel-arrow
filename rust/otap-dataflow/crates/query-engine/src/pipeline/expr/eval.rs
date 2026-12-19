@@ -209,50 +209,6 @@ impl ScopedExpr {
             Self::BitmapNot(child) => execute_bitmap_not_as_value(child, otap_batch, eval_ctx),
         }
     }
-
-    /// Evaluate this node directly on the provided `RecordBatch`, ignoring scope resolution.
-    ///
-    /// Used for nested attribute pipelines where the "root" is the attributes batch itself
-    /// (e.g., `logs | apply attributes { set value = value + 2 }`).
-    ///
-    /// Supports `Eval(DatafusionExpr)` nodes only
-    //
-    /// TODO: get rid of this
-    pub(crate) fn evaluate_on_attrs_batch(
-        &mut self,
-        attrs_record_batch: &RecordBatch,
-        eval_ctx: &EvalContext<'_>,
-    ) -> Result<ColumnarValue> {
-        match self {
-            Self::Eval {
-                eval:
-                    LeafEval::DatafusionExpr {
-                        logical_expr,
-                        physical_expr,
-                        projection,
-                        projection_opts,
-                        missing_data_passes,
-                        ..
-                    },
-                ..
-            } => {
-                match projection.project_attrs_record_batch(attrs_record_batch, projection_opts)? {
-                    Some(projected_rb) => {
-                        evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)
-                    }
-                    None => Ok(ColumnarValue::Scalar(if *missing_data_passes {
-                        ScalarValue::Boolean(Some(true))
-                    } else {
-                        ScalarValue::Null
-                    })),
-                }
-            }
-            _ => Err(Error::InvalidPipelineError {
-                cause: "only Eval(DatafusionExpr) can be evaluated on a provided batch".into(),
-                query_location: None,
-            }),
-        }
-    }
 }
 
 /// Execute an `Eval` node as a value.

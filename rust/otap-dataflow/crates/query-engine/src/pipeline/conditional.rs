@@ -434,8 +434,10 @@ impl PipelineStage for ConditionalPipelineStage {
         task_context: Arc<TaskContext>,
         exec_state: &mut ExecutionState,
     ) -> Result<OtapArrowRecords> {
-        let eval_ctx = EvalContext::new_for_attributes(attrs_id, session_ctx, exec_state);
-        let attrs_payload_type = eval_ctx.payload_type(&otap_batch);
+        let attrs_payload_type = {
+            let eval_ctx = EvalContext::new_for_attributes(attrs_id, session_ctx, exec_state);
+            eval_ctx.payload_type(&otap_batch)
+        }; // eval_ctx dropped here, exec_state borrow released
         let Some(attrs_record_batch) = otap_batch.get(attrs_payload_type) else {
             // nothing to do
             return Ok(otap_batch);
@@ -466,13 +468,23 @@ impl PipelineStage for ConditionalPipelineStage {
                 break;
             }
 
-            // evaluate the branch condition directly on the attributes record batch
-            let predicate = branch.condition.evaluate_on_attrs_batch(
-                &attrs_record_batch,
-                &EvalContext::new(session_ctx, exec_state),
-            )?;
-            let predicate_selection_vec =
-                scoped_value_to_boolean_array(predicate, attrs_record_batch.num_rows())?;
+            // Evaluate the branch condition using execute_as_value on the full OTAP batch.
+            // This works with any ScopedExpr variant (Eval, JoinAndEval, BitmapAnd, etc.),
+            // unlike the old evaluate_on_attrs_batch which only supported Eval(DatafusionExpr).
+            //
+            // We create a fresh EvalContext scoped to this iteration so the exec_state
+            // borrow is released before we mutably borrow exec_state below for stage execution.
+            let predicate_selection_vec = {
+                let iter_eval_ctx =
+                    EvalContext::new_for_attributes(attrs_id, session_ctx, exec_state);
+                let Some(predicate_result) =
+                    branch.condition.execute_as_value(&otap_batch, &iter_eval_ctx)?
+                else {
+                    // Missing data — treat as no match (selection vector is all false)
+                    continue;
+                };
+                scoped_value_to_boolean_array(predicate_result.values, attrs_record_batch.num_rows())?
+            };
 
             // select only the rows that match this branch AND were not already selected
             // by a previous branch

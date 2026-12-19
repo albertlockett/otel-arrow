@@ -125,20 +125,10 @@ impl PipelineStage for FilterPipelineStage {
             return Ok(otap_batch);
         }
 
-        // let result = self.predicate.evaluate_on_attrs_batch(
-        //     attrs_record_batch,
-        //     &eval_ctx,
-        // )?;
-
         let Some(result) = self.predicate.execute_as_value(&otap_batch, &eval_ctx)? else {
             // TODO - missing data?
             todo!()
         };
-
-        println!("scope result = {result:?}");
-
-        // TODO - do we need to line the thing up with the record? (don't think so), if so
-        // we should make it so we don't
 
         let selection_vec =
             scoped_value_to_boolean_array(result.values, attrs_record_batch.num_rows())?;
