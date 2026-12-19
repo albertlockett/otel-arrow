@@ -35,7 +35,7 @@ use crate::error::{Error, Result};
 use crate::pipeline::Pipeline;
 use crate::pipeline::expr::eval::{EvalContext, align_value_to_record};
 use crate::pipeline::expr::planner::ExprPlanner;
-use crate::pipeline::expr::visitor::{FoldLiterals, visit_scoped_expr};
+use crate::pipeline::expr::visitor::{FoldLiterals, FoldStaticFunctions, visit_scoped_expr};
 use crate::pipeline::expr::{DataScope, ScopedExpr};
 use crate::pipeline::planner::{RecordType, SignalContext};
 use crate::pipeline::project::anyval::is_any_value_data_type;
@@ -94,6 +94,7 @@ impl Partitioner {
             ExprPlanner::new(true, RecordType::Signal(signal_context), node_bindings);
         let mut planned_expr = expr_planner.plan_scalar(&scalar_expr, &functions)?;
         visit_scoped_expr(&mut FoldLiterals, &mut planned_expr.expr);
+        visit_scoped_expr(&mut FoldStaticFunctions, &mut planned_expr.expr);
 
         Ok(Self {
             expr: planned_expr.expr,

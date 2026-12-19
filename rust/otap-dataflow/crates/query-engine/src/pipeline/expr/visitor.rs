@@ -206,6 +206,66 @@ impl ScopedExprVisitor for FoldLiterals {
     }
 }
 
+/// Returns true if the expression is a scalar function call whose arguments are
+/// all literals (or themselves static function calls), i.e. the call does not
+/// depend on any input data.
+fn is_static_function_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarFunction(sf) => {
+            println!("------------------ sf = {sf:#?}");
+            // An empty argument list satisfies "all args are literals" vacuously,
+            // so this also covers the no-arg case.
+            let g = sf.args.iter().all(|arg| match arg {
+                Expr::Literal(_, _) => true,
+                Expr::ScalarFunction(_) => is_static_function_call(arg),
+                _ => false,
+            });
+
+            println!("g = {g:?}");
+            g
+        }
+        _ => false,
+    }
+}
+
+/// A pass that folds static (data-independent) scalar function calls out of
+/// [`JoinAndEval`] nodes.
+///
+/// When a `JoinAndEval`'s eval expression is a scalar function call whose
+/// arguments are all literals (or the call takes no arguments), the call does
+/// not depend on any input data, so the join is unnecessary: the children's
+/// results are unused. The node is converted to a plain `Eval` and the
+/// children are dropped.
+pub(crate) struct FoldStaticFunctions;
+
+impl ScopedExprVisitor for FoldStaticFunctions {
+    fn visit(&mut self, node: &mut ScopedExpr) {
+        let ScopedExpr::JoinAndEval { eval, .. } = node else {
+            return;
+        };
+
+        let is_static = match eval {
+            LeafEval::DatafusionExpr { logical_expr, .. } => {
+                is_static_function_call(logical_expr)
+            }
+            _ => false,
+        };
+
+        if !is_static {
+            return;
+        }
+
+        // The eval does not reference any of the children's output, so the join
+        // is unnecessary. Take the eval out and rebuild the node as a plain
+        // Eval, dropping the children.
+        let eval = std::mem::replace(eval, build_empty_eval());
+        *node = ScopedExpr::Eval {
+            scope: DataScope::Record,
+            eval,
+        };
+    }
+}
+
 #[cfg(test)]
 mod test {
     use std::ops::Add;

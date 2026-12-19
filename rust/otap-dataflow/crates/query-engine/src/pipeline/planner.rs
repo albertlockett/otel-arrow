@@ -35,7 +35,7 @@ use crate::pipeline::attributes::AttributeTransformPipelineStage;
 use crate::pipeline::conditional::{ConditionalPipelineStage, ConditionalPipelineStageBranch};
 use crate::pipeline::expr::planner::ExprPlanner;
 use crate::pipeline::expr::types::MetricDataPointType;
-use crate::pipeline::expr::visitor::{FoldLiterals, visit_scoped_expr};
+use crate::pipeline::expr::visitor::{FoldLiterals, FoldStaticFunctions, visit_scoped_expr};
 use crate::pipeline::expr::{DataScope, ScopedExpr};
 use crate::pipeline::filter::FilterPipelineStage;
 use crate::pipeline::fork::{ForkPipelineStage, ForkPipelineStageBranch};
@@ -527,6 +527,7 @@ impl<'a> PipelinePlanner<'a> {
         let mut scoped_op = planner.plan_logical(logical_expr, functions)?;
         println!("scoped_op before = {scoped_op:#?}");
         visit_scoped_expr(&mut FoldLiterals, &mut scoped_op);
+        visit_scoped_expr(&mut FoldStaticFunctions, &mut scoped_op);
         println!("scoped_op after = {scoped_op:#?}");
         let filter_stage = FilterPipelineStage::new(scoped_op);
 
@@ -1092,6 +1093,7 @@ impl<'a> PipelinePlanner<'a> {
             // create new assignment argument
             let mut source = scoped_planner.plan_scalar(set_expr.get_source(), functions)?;
             visit_scoped_expr(&mut FoldLiterals, &mut source.expr);
+            visit_scoped_expr(&mut FoldStaticFunctions, &mut source.expr);
             let assignment = Assignment {
                 dest_column: ColumnAccessor::try_from_value_accessor(
                     dest.get_value_accessor(),
