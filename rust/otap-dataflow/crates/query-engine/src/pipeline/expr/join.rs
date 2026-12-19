@@ -2022,6 +2022,84 @@ pub mod bench_support {
     }
 }
 
+/// Joins the root record batch to non-root attribute batches for assignment.
+///
+/// Maps each attribute row's parent_id to a value from the record batch by matching
+/// record.{resource,scope}.id == attrs.parent_id.
+///
+/// Used when a Record-scoped expression result (e.g., `severity_text`) needs to be
+/// assigned to a resource/scope attribute (e.g., `set resource.attribute["x"] = severity_text`).
+///
+/// The result follows the attribute batch's row order (one output row per attribute row),
+/// taking the value from the first record matching each parent ID.
+pub(crate) struct RecordToNonRootAttrsJoin {
+    /// Which ID column to use from the source record batch.
+    id_column: RecordToNonRootAttrsIdColumn,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RecordToNonRootAttrsIdColumn {
+    Resource,
+    Scope,
+}
+
+impl RecordToNonRootAttrsJoin {
+    pub(crate) fn new(id_column: RecordToNonRootAttrsIdColumn) -> Self {
+        Self { id_column }
+    }
+}
+
+impl JoinExec for RecordToNonRootAttrsJoin {
+    fn rows_to_take(
+        &self,
+        left: &JoinInput,      // destination: has dest attrs parent_ids
+        right: &JoinInput,     // source: record batch with resource/scope IDs
+        _otap_batch: &OtapArrowRecords,
+    ) -> Result<Int32Array> {
+        // Build lookup: resource/scope_id -> first index in record batch
+        let source_ids = match self.id_column {
+            RecordToNonRootAttrsIdColumn::Resource => right.resource_ids.as_ref(),
+            RecordToNonRootAttrsIdColumn::Scope => right.scope_ids.as_ref(),
+        }
+        .ok_or_else(|| missing_column_err("resource.id or scope.id"))?;
+
+        let source_ids = source_ids
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .ok_or_else(|| invalid_column_type_error(source_ids.data_type()))?;
+
+        let lookup = U16IdJoinLookup::new_from_primitive(source_ids);
+
+        // Each destination attribute row needs a value from a record whose
+        // resource/scope ID matches the attribute's parent_id.
+        let dest_parent_ids = left
+            .parent_ids
+            .as_ref()
+            .ok_or_else(|| missing_column_err(consts::PARENT_ID))?;
+
+        let dest_parent_ids = dest_parent_ids
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .ok_or_else(|| invalid_column_type_error(dest_parent_ids.data_type()))?;
+
+        Ok(Int32Array::from_iter(dest_parent_ids.iter().map(|id| {
+            id.and_then(|id| lookup.lookup(id).map(|i| i as i32))
+        })))
+    }
+
+    fn join(
+        &self,
+        left: &JoinInput,
+        right: &JoinInput,
+        otap_batch: &OtapArrowRecords,
+    ) -> Result<RecordBatch> {
+        let to_take = self.rows_to_take(left, right, otap_batch)?;
+        let right_values = right.values.to_array(right.ids.as_ref().map(|c| c.len()).unwrap_or(1))?;
+        let joined_arr = take(&right_values, &to_take, None)?;
+        to_join_result(left, joined_arr)
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
