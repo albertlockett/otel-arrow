@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use crate::pipeline::project::Projection;
-use datafusion::common::tree_node::{TreeNode, Transformed};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::{Expr, lit};
 use datafusion::scalar::ScalarValue;
 
@@ -54,6 +54,16 @@ pub(crate) fn visit_scoped_expr(visitor: &mut impl ScopedExprVisitor, node: &mut
     visitor.visit(node);
 }
 
+/// Replacement value for a folded child — either a literal scalar or an
+/// inlined logical expression from a StaticScalar [`Eval`] child.
+pub(crate) enum ScalarReplacement {
+    /// A literal scalar value (from `Expr::Literal` children).
+    Literal(ScalarValue),
+    /// The full logical expression of a StaticScalar Eval child (for inlining
+    /// static function calls like `now()` or `contains(lit("x"), lit("y"))`).
+    Expr(Expr),
+}
+
 /// Returns true if the child is an [`Eval`] node whose expression is a
 /// pure literal (`Expr::Literal`).
 fn is_literal_expr(child: &ScopedExpr) -> bool {
@@ -64,6 +74,20 @@ fn is_literal_expr(child: &ScopedExpr) -> bool {
                 logical_expr: Expr::Literal(_, _),
                 ..
             },
+            ..
+        }
+    )
+}
+
+/// Returns true if the child is an [`Eval`] node with [`DataScope::StaticScalar`].
+///
+/// Such children have no column references and can be inlined as their full
+/// logical expression (e.g., `ScalarFunction(now())` for the `now()` function).
+fn is_static_scalar_eval(child: &ScopedExpr) -> bool {
+    matches!(
+        child,
+        ScopedExpr::Eval {
+            scope: DataScope::StaticScalar,
             ..
         }
     )
@@ -86,15 +110,44 @@ fn build_empty_eval() -> LeafEval {
 pub(crate) struct FoldLiterals;
 
 impl FoldLiterals {
+    /// Extract a replacement value from a folded child.
+    ///
+    /// Returns `Some(Literal(sv))` for literal Eval children,
+    /// `Some(Expr(e))` for StaticScalar Eval children (function calls like `now()`),
+    /// and `None` for non-foldable children.
+    fn extract_replacement(child: &ScopedExpr) -> Option<ScalarReplacement> {
+        if let Some(scalar) = Self::extract_scalar(child) {
+            return Some(ScalarReplacement::Literal(scalar));
+        }
+        if let Some(expr) = Self::extract_static_scalar_expr(child) {
+            return Some(ScalarReplacement::Expr(expr));
+        }
+        None
+    }
+
     /// Extract the scalar value from a literal Eval child, or None if not a literal.
     fn extract_scalar(child: &ScopedExpr) -> Option<ScalarValue> {
         if let ScopedExpr::Eval {
             eval: LeafEval::DatafusionExpr { logical_expr, .. },
             ..
-        } = child {
+        } = child
+        {
             if let Expr::Literal(scalar, _) = logical_expr {
                 return Some(scalar.clone());
             }
+        }
+        None
+    }
+
+    /// Extract the logical expression from a StaticScalar Eval child.
+    fn extract_static_scalar_expr(child: &ScopedExpr) -> Option<Expr> {
+        if let ScopedExpr::Eval {
+            eval: LeafEval::DatafusionExpr { logical_expr, .. },
+            scope: DataScope::StaticScalar,
+            ..
+        } = child
+        {
+            return Some(logical_expr.clone());
         }
         None
     }
@@ -115,8 +168,10 @@ impl FoldLiterals {
             ..
         } = eval
         {
-            let old_expr =
-                std::mem::replace(logical_expr, Expr::Literal(ScalarValue::Boolean(None), None));
+            let old_expr = std::mem::replace(
+                logical_expr,
+                Expr::Literal(ScalarValue::Boolean(None), None),
+            );
             let result = old_expr.transform(|expr| {
                 if let Expr::Column(col) = &expr {
                     if let Some(old_idx) = Self::parse_arg_index(&col.name) {
@@ -162,35 +217,49 @@ impl ScopedExprVisitor for FoldLiterals {
 
         // Build replacement expressions for each arg_N.
         // Literal children: replaced with lit(scalar_value).
-        // Non-literal children: replaced with remapped arg_N column.
+        // StaticScalar Eval children: replaced with the inlined logical expression.
+        // Non-foldable children: replaced with remapped arg_N column.
         let mut fold_flags: Vec<bool> = Vec::with_capacity(children.len());
         let mut replacements: Vec<Expr> = Vec::with_capacity(children.len());
         let mut new_idx = 0usize;
 
         for child in children.iter() {
-            if let Some(scalar) = Self::extract_scalar(child) {
-                fold_flags.push(true);
-                replacements.push(Expr::Literal(scalar.clone(), None));
-            } else {
-                fold_flags.push(false);
-                replacements.push(Expr::Column(
-                    datafusion::common::Column::from_name(&format!("arg_{new_idx}")),
-                ));
-                new_idx += 1;
+            match Self::extract_replacement(child) {
+                Some(ScalarReplacement::Literal(scalar)) => {
+                    fold_flags.push(true);
+                    replacements.push(Expr::Literal(scalar, None));
+                }
+                Some(ScalarReplacement::Expr(expr)) => {
+                    // StaticScalar Eval child: fold it and inline its expression.
+                    fold_flags.push(true);
+                    replacements.push(expr);
+                }
+                None => {
+                    fold_flags.push(false);
+                    replacements.push(Expr::Column(datafusion::common::Column::from_name(
+                        &format!("arg_{new_idx}"),
+                    )));
+                    new_idx += 1;
+                }
             }
         }
 
-        // If nothing was folded, no need to modify.
-        if !fold_flags.iter().any(|&f| f) {
-            return;
-        }
-
-        // If ALL children are folded, convert to a plain Eval.
-        if fold_flags.iter().all(|&f| f) {
+        // Determine folding outcome.
+        // - Empty children: vacuous truth, all trivially folded → convert to plain Eval.
+        // - All foldable: convert to plain Eval.
+        // - Mixed: transform eval args and drain folded children.
+        // - None foldable: nothing to do.
+        let all_foldable = children.is_empty() || fold_flags.iter().all(|&f| f);
+        if all_foldable {
             *node = ScopedExpr::Eval {
                 scope: DataScope::StaticScalar,
                 eval: std::mem::replace(eval, build_empty_eval()),
             };
+            return;
+        }
+
+        if !fold_flags.iter().any(|&f| f) {
+            // Nothing was folded but some children exist (all non-foldable).
             return;
         }
 
@@ -203,66 +272,6 @@ impl ScopedExprVisitor for FoldLiterals {
             .zip(fold_flags.into_iter())
             .filter_map(|(child, folded)| if !folded { Some(child) } else { None })
             .collect();
-    }
-}
-
-/// Returns true if the expression is a scalar function call whose arguments are
-/// all literals (or themselves static function calls), i.e. the call does not
-/// depend on any input data.
-fn is_static_function_call(expr: &Expr) -> bool {
-    match expr {
-        Expr::ScalarFunction(sf) => {
-            println!("------------------ sf = {sf:#?}");
-            // An empty argument list satisfies "all args are literals" vacuously,
-            // so this also covers the no-arg case.
-            let g = sf.args.iter().all(|arg| match arg {
-                Expr::Literal(_, _) => true,
-                Expr::ScalarFunction(_) => is_static_function_call(arg),
-                _ => false,
-            });
-
-            println!("g = {g:?}");
-            g
-        }
-        _ => false,
-    }
-}
-
-/// A pass that folds static (data-independent) scalar function calls out of
-/// [`JoinAndEval`] nodes.
-///
-/// When a `JoinAndEval`'s eval expression is a scalar function call whose
-/// arguments are all literals (or the call takes no arguments), the call does
-/// not depend on any input data, so the join is unnecessary: the children's
-/// results are unused. The node is converted to a plain `Eval` and the
-/// children are dropped.
-pub(crate) struct FoldStaticFunctions;
-
-impl ScopedExprVisitor for FoldStaticFunctions {
-    fn visit(&mut self, node: &mut ScopedExpr) {
-        let ScopedExpr::JoinAndEval { eval, .. } = node else {
-            return;
-        };
-
-        let is_static = match eval {
-            LeafEval::DatafusionExpr { logical_expr, .. } => {
-                is_static_function_call(logical_expr)
-            }
-            _ => false,
-        };
-
-        if !is_static {
-            return;
-        }
-
-        // The eval does not reference any of the children's output, so the join
-        // is unnecessary. Take the eval out and rebuild the node as a plain
-        // Eval, dropping the children.
-        let eval = std::mem::replace(eval, build_empty_eval());
-        *node = ScopedExpr::Eval {
-            scope: DataScope::Record,
-            eval,
-        };
     }
 }
 
@@ -282,12 +291,22 @@ mod test {
     use crate::pipeline::expr::{JoinKind, LeafEval, MissingDataBehaviour, ScopedExpr};
     use crate::pipeline::state::ExecutionState;
 
-    use super::{FoldLiterals, ScopedExprVisitor, visit_scoped_expr};
+    use super::{FoldLiterals, ScalarReplacement, ScopedExprVisitor, visit_scoped_expr};
 
     /// Helper: create an `Eval(DatafusionExpr)` node for a root-scoped expression.
     fn root_eval(expr: Expr) -> ScopedExpr {
         ScopedExpr::Eval {
             scope: DataScope::Record,
+            eval: LeafEval::new_df_expr(expr, false).unwrap(),
+        }
+    }
+
+    /// Helper: create an `Eval(DatafusionExpr)` node with StaticScalar scope.
+    /// This simulates a child node that has already been folded to StaticScalar
+    /// (e.g., a zero-arg function like `now()` or a function with all-literal args).
+    fn static_scalar_eval(expr: Expr) -> ScopedExpr {
+        ScopedExpr::Eval {
+            scope: DataScope::StaticScalar,
             eval: LeafEval::new_df_expr(expr, false).unwrap(),
         }
     }
@@ -549,5 +568,201 @@ mod test {
             }
             other => panic!("expected JoinAndEval, got {other:?}"),
         }
+    }
+
+    /// Scenario: FoldLiterals folds StaticScalar Eval children by inlining their expression.
+    /// Guarantees: when a StaticScalar Eval child is referenced by the eval via arg_N,
+    /// it is removed from the children list and its logical expression is inlined as
+    /// the replacement for arg_N.
+    #[test]
+    fn test_fold_literals_folds_static_scalar_eval_child() {
+        use crate::pipeline::functions::expr_fn::contains;
+
+        // StaticScalar Eval child: contains(lit("needle"), lit("haystack"))
+        // This simulates a child that was already folded to StaticScalar.
+        let static_child = static_scalar_eval(contains(lit("needle"), lit("haystack")));
+        let column_child = root_eval(col("value"));
+
+        let mut tree = ScopedExpr::JoinAndEval {
+            children: vec![column_child, static_child],
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+            eval: LeafEval::new_df_expr(
+                Expr::Column(datafusion::common::Column::from_name("arg_0"))
+                    .eq(Expr::Column(datafusion::common::Column::from_name("arg_1"))),
+                false,
+            )
+            .unwrap(),
+        };
+
+        visit_scoped_expr(&mut FoldLiterals, &mut tree);
+
+        // The StaticScalar Eval child should be folded: only the column child remains.
+        match &tree {
+            ScopedExpr::JoinAndEval { children, eval, .. } => {
+                assert_eq!(
+                    children.len(),
+                    1,
+                    "StaticScalar Eval child should be folded"
+                );
+                // The eval should have arg_1 replaced with the contains() expression.
+                if let LeafEval::DatafusionExpr { logical_expr, .. } = eval {
+                    if let Expr::BinaryExpr(bin) = logical_expr {
+                        let left_expr = bin.left.as_ref();
+                        let right_expr = bin.right.as_ref();
+                        assert!(
+                            matches!(left_expr, Expr::Column(c) if c.name == "arg_0"),
+                            "left should be arg_0, got {left_expr:?}"
+                        );
+                        assert!(
+                            matches!(right_expr, Expr::ScalarFunction(_)),
+                            "right should be inlined ScalarFunction, got {right_expr:?}"
+                        );
+                    } else {
+                        panic!("expected BinaryExpr, got {logical_expr:?}");
+                    }
+                } else {
+                    panic!("expected DatafusionExpr eval");
+                }
+            }
+            other => panic!("expected JoinAndEval, got {other:?}"),
+        }
+    }
+
+    /// Scenario: FoldLiterals folds all StaticScalar Eval children into a plain Eval.
+    /// Guarantees: when all children are StaticScalar Eval nodes, the JoinAndEval is
+    /// replaced with a plain Eval node carrying StaticScalar scope and the inlined
+    /// expression (with arg_N references replaced by the child expressions).
+    #[test]
+    fn test_fold_literals_all_static_scalar_to_eval() {
+        use crate::pipeline::functions::expr_fn::contains;
+
+        // Both children are StaticScalar Eval nodes.
+        let left = static_scalar_eval(lit("needle"));
+        let right = static_scalar_eval(lit("haystack"));
+
+        let mut tree = ScopedExpr::JoinAndEval {
+            children: vec![left, right],
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+            eval: LeafEval::new_df_expr(
+                contains(
+                    Expr::Column(datafusion::common::Column::from_name("arg_0")),
+                    Expr::Column(datafusion::common::Column::from_name("arg_1")),
+                ),
+                false,
+            )
+            .unwrap(),
+        };
+
+        visit_scoped_expr(&mut FoldLiterals, &mut tree);
+
+        // After folding all children are StaticScalar -> converted to plain Eval
+        assert!(matches!(
+            tree,
+            ScopedExpr::Eval {
+                scope: DataScope::StaticScalar,
+                eval: LeafEval::DatafusionExpr { logical_expr, .. }
+            }
+            if matches!(logical_expr, Expr::ScalarFunction(_))
+        ));
+    }
+
+    /// Scenario: FoldLiterals mixes StaticScalar Eval and Record Eval children.
+    /// Guarantees: StaticScalar Eval children are folded and inlined, Record Eval
+    /// children are preserved and remapped to new arg_N indices.
+    #[test]
+    fn test_fold_literals_mixed_static_scalar_and_record_children() {
+        use crate::pipeline::functions::expr_fn::contains;
+
+        // StaticScalar child at index 0, Record child at index 1.
+        let static_child = static_scalar_eval(lit("needle"));
+        let record_child = root_eval(col("value"));
+
+        let mut tree = ScopedExpr::JoinAndEval {
+            children: vec![static_child, record_child],
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+            // eval: contains(arg_0, arg_1) where arg_0 is StaticScalar (folded)
+            // and arg_1 is Record (preserved, remapped to arg_0).
+            eval: LeafEval::new_df_expr(
+                contains(
+                    Expr::Column(datafusion::common::Column::from_name("arg_0")),
+                    Expr::Column(datafusion::common::Column::from_name("arg_1")),
+                ),
+                false,
+            )
+            .unwrap(),
+        };
+
+        visit_scoped_expr(&mut FoldLiterals, &mut tree);
+
+        match &tree {
+            ScopedExpr::JoinAndEval { children, eval, .. } => {
+                // Only the Record child should remain (StaticScalar was folded).
+                assert_eq!(
+                    children.len(),
+                    1,
+                    "StaticScalar child should be folded, Record child preserved"
+                );
+                // The eval should have arg_0 replaced with static child's expression,
+                // and arg_1 remapped to arg_0 (since only one non-literal child remains).
+                if let LeafEval::DatafusionExpr { logical_expr, .. } = eval {
+                    if let Expr::ScalarFunction(sf) = logical_expr {
+                        assert_eq!(sf.args.len(), 2, "should have 2 arguments after folding");
+                        // arg_0 should be inlined from StaticScalar child
+                        assert!(
+                            matches!(sf.args[0], Expr::Literal(_, _)),
+                            "first arg should be inlined literal, got {:?}",
+                            sf.args[0]
+                        );
+                        // arg_1 should be remapped to arg_0 (the remaining Record child)
+                        assert!(
+                            matches!(sf.args[1], Expr::Column(ref c) if c.name == "arg_0"),
+                            "second arg should be remapped arg_0, got {:?}",
+                            sf.args[1]
+                        );
+                    } else {
+                        panic!("expected ScalarFunction, got {logical_expr:?}");
+                    }
+                } else {
+                    panic!("expected DatafusionExpr eval");
+                }
+            }
+            other => panic!("expected JoinAndEval, got {other:?}"),
+        }
+    }
+
+    /// Scenario: FoldLiterals handles zero-children JoinAndEval (vacuous truth).
+    /// Guarantees: a JoinAndEval with empty children that evaluates to StaticScalar
+    /// is converted to a plain Eval node.
+    #[test]
+    fn test_fold_literals_zero_children_all_folded() {
+        // JoinAndEval with zero literal children -> all trivially folded.
+        let mut tree = ScopedExpr::JoinAndEval {
+            children: vec![],
+            join_kind: JoinKind::Inner,
+            missing_data: MissingDataBehaviour::PropagateMissing,
+            short_circuit: None,
+            eval: LeafEval::new_df_expr(lit(42i32), false).unwrap(),
+        };
+
+        visit_scoped_expr(&mut FoldLiterals, &mut tree);
+
+        // Zero children -> all folded -> converted to plain Eval.
+        assert!(matches!(
+            tree,
+            ScopedExpr::Eval {
+                scope: DataScope::StaticScalar,
+                eval: LeafEval::DatafusionExpr {
+                    logical_expr: Expr::Literal(_, _),
+                    ..
+                },
+                ..
+            }
+        ));
     }
 }
