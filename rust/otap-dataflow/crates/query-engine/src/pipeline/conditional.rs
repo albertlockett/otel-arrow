@@ -469,8 +469,7 @@ impl PipelineStage for ConditionalPipelineStage {
             }
 
             // Evaluate the branch condition using execute_as_value on the full OTAP batch.
-            // This works with any ScopedExpr variant (Eval, JoinAndEval, BitmapAnd, etc.),
-            // unlike the old evaluate_on_attrs_batch which only supported Eval(DatafusionExpr).
+            // This works with any ScopedExpr variant (Eval, JoinAndEval).
             //
             // We create a fresh EvalContext scoped to this iteration so the exec_state
             // borrow is released before we mutably borrow exec_state below for stage execution.

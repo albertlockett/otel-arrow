@@ -982,11 +982,6 @@ impl<'a> PipelinePlanner<'a> {
                     };
                     children_ref || eval_ref
                 }
-                ScopedExpr::BitmapAnd(left, right) | ScopedExpr::BitmapOr(left, right) => {
-                    source_references_col_or_key(left, referenced)
-                        || source_references_col_or_key(right, referenced)
-                }
-                ScopedExpr::BitmapNot(child) => source_references_col_or_key(child, referenced),
             }
         }
 

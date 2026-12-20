@@ -28,8 +28,6 @@ pub(crate) trait ScopedExprVisitor {
 /// then the node itself.
 ///
 /// Only `JoinAndEval` has children — `Eval` is a leaf.
-///
-/// TODO: handle BitmapAnd, BitmapOr, BitmapNot variants.
 pub(crate) fn visit_scoped_expr(visitor: &mut impl ScopedExprVisitor, node: &mut ScopedExpr) {
     match node {
         ScopedExpr::JoinAndEval { children, .. } => {
@@ -38,18 +36,6 @@ pub(crate) fn visit_scoped_expr(visitor: &mut impl ScopedExprVisitor, node: &mut
             }
         }
         ScopedExpr::Eval { .. } => {}
-        // TODO: handle BitmapAnd, BitmapOr, BitmapNot variants
-        ScopedExpr::BitmapAnd(left, right) => {
-            visit_scoped_expr(visitor, left);
-            visit_scoped_expr(visitor, right);
-        }
-        ScopedExpr::BitmapOr(left, right) => {
-            visit_scoped_expr(visitor, left);
-            visit_scoped_expr(visitor, right);
-        }
-        ScopedExpr::BitmapNot(child) => {
-            visit_scoped_expr(visitor, child);
-        }
     }
     visitor.visit(node);
 }

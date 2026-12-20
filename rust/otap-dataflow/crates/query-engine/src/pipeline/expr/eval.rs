@@ -5,10 +5,6 @@
 //!
 //! This module contains the logic for evaluating a `ScopedExpr` tree and producing a
 //! `ScopedValue` result. Each variant has its own evaluation strategy.
-//!
-//! The core evaluation functions (`eval_df_expr_value` and `join_and_eval_value`) are also
-//! used by the `bitmap` module when it needs to evaluate a node as a value first and then
-//! convert the result to an `IdMask`.
 
 use std::borrow::Cow;
 use std::ops::Deref;
@@ -42,21 +38,18 @@ use otel_arrow_dfe_pdata::schema::consts;
 use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 
 use crate::error::{Error, Result};
-use crate::pipeline::expr::bitmap::combine_scope;
 use crate::pipeline::expr::join::{JoinInput, join, multi_join};
 use crate::pipeline::expr::types::MetricDataPointType;
 use crate::pipeline::expr::{
     DataScope, JoinKind, LeafEval, MissingDataBehaviour, SCALAR_RECORD_BATCH_INPUT, ScopedExpr,
     ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
-use crate::pipeline::id_mask::IdMask;
 use crate::pipeline::planner::AttributesIdentifier;
 use crate::pipeline::project::anyval::{
     find_any_value_columns, project_any_value_columns, stitch_partitioned_results,
 };
 use crate::pipeline::project::{Projection, ProjectionOptions};
 use crate::pipeline::state::ExecutionState;
-use otel_arrow_dfe_pdata::otap::filter::IdBitmapPool;
 
 /// Context for evaluating [`ScopedExpr`]
 pub(crate) struct EvalContext<'a> {
@@ -200,13 +193,6 @@ impl ScopedExpr {
                 otap_batch,
                 eval_ctx,
             ),
-            Self::BitmapAnd(left, right) => {
-                execute_bitmap_and_as_value(left, right, otap_batch, eval_ctx)
-            }
-            Self::BitmapOr(left, right) => {
-                execute_bitmap_or_as_value(left, right, otap_batch, eval_ctx)
-            }
-            Self::BitmapNot(child) => execute_bitmap_not_as_value(child, otap_batch, eval_ctx),
         }
     }
 }
@@ -327,8 +313,8 @@ pub(super) fn eval_datafusion_expr_value(
 
             // Derive scope from the result's shape for folded Eval nodes.
             // Only applies when the declared scope is Record (from visitor-folded
-            // JoinAndEval → Eval). For Attribute/Parent scopes the declared scope
-            // carries semantics that downstream nodes (e.g. BitmapNot) depend on,
+            // JoinAndEval -> Eval). For Attribute/Parent scopes the declared scope
+            // carries semantics that downstream nodes depend on,
             // so we must not override it.
             let coerced_vals = coerce_nulls_for_predicate(result_vals, *missing_data_passes);
 
@@ -591,67 +577,6 @@ fn coerce_nulls_for_predicate(
     result_vals
 }
 
-/// Execute a `BitmapAnd` node as a value.
-///
-/// Evaluates both children as IdMasks (staying in bitmap space), intersects them, then
-/// materializes the combined result to a root-aligned BooleanArray once. This avoids
-/// aligning each child independently which would do duplicate parent_id -> root mappings.
-fn execute_bitmap_and_as_value(
-    left: &mut Box<ScopedExpr>,
-    right: &mut Box<ScopedExpr>,
-    otap_batch: &OtapArrowRecords,
-    eval_ctx: &EvalContext<'_>,
-) -> Result<Option<ScopedValue>> {
-    let mut pool = IdBitmapPool::new();
-    let left_result = left.execute_as_id_mask(otap_batch, eval_ctx, &mut pool)?;
-
-    // short-circuit: if left is all-false, skip right
-    if left_result.mask == IdMask::None {
-        return materialize_id_mask_to_value(IdMask::None, None, otap_batch, eval_ctx);
-    }
-
-    let right_result = right.execute_as_id_mask(otap_batch, eval_ctx, &mut pool)?;
-    let combined_scope = combine_scope(left_result.scope, right_result.scope);
-    let combined = left_result.mask.combine_and(right_result.mask, &mut pool);
-    materialize_id_mask_to_value(combined, combined_scope, otap_batch, eval_ctx)
-}
-
-/// Execute a `BitmapOr` node as a value.
-///
-/// Same strategy as `BitmapAnd` -- stays in IdMask space and materializes once at the end.
-fn execute_bitmap_or_as_value(
-    left: &mut Box<ScopedExpr>,
-    right: &mut Box<ScopedExpr>,
-    otap_batch: &OtapArrowRecords,
-    eval_ctx: &EvalContext<'_>,
-) -> Result<Option<ScopedValue>> {
-    let mut pool = IdBitmapPool::new();
-    let left_result = left.execute_as_id_mask(otap_batch, eval_ctx, &mut pool)?;
-
-    // short-circuit: if left is all-true, skip right
-    // TODO - should we also be checking if it's weirdly IdMask::Some(x) where x.false() == 0 ? or w/e? (same for NotSome)
-    if left_result.mask == IdMask::All {
-        return materialize_id_mask_to_value(IdMask::All, None, otap_batch, eval_ctx);
-    }
-
-    let right_result = right.execute_as_id_mask(otap_batch, eval_ctx, &mut pool)?;
-    let combined_scope = combine_scope(left_result.scope, right_result.scope);
-    let combined = left_result.mask.combine_or(right_result.mask, &mut pool);
-    materialize_id_mask_to_value(combined, combined_scope, otap_batch, eval_ctx)
-}
-
-/// Execute a `BitmapNot` node as a value.
-fn execute_bitmap_not_as_value(
-    child: &mut Box<ScopedExpr>,
-    otap_batch: &OtapArrowRecords,
-    eval_ctx: &EvalContext<'_>,
-) -> Result<Option<ScopedValue>> {
-    let mut pool = IdBitmapPool::new();
-    let child_result = child.execute_as_id_mask(otap_batch, eval_ctx, &mut pool)?;
-    let inverted = invert_id_mask(child_result.mask);
-    materialize_id_mask_to_value(inverted, child_result.scope, otap_batch, eval_ctx)
-}
-
 /// Evaluate a DataFusion expression on a RecordBatch.
 /// A record batch with no columns and a single row, used to evaluate an expression once when
 /// all of its input data is absent from the batch.
@@ -794,241 +719,6 @@ pub(crate) fn scoped_value_to_join_input(
     }
 
     Ok(result)
-}
-
-/// Invert an `IdMask`: `All` <-> `None`, `Some` <-> `NotSome`.
-pub(super) fn invert_id_mask(mask: IdMask) -> IdMask {
-    match mask {
-        IdMask::All => IdMask::None,
-        IdMask::None => IdMask::All,
-        IdMask::Some(bm) => IdMask::NotSome(bm),
-        IdMask::NotSome(bm) => IdMask::Some(bm),
-    }
-}
-
-/// Materialize an `IdMask` to a root-aligned `BooleanArray` wrapped in a `ScopedValue`.
-///
-/// The `mask_scope`, if passed, parameter will be used to determine which ID column
-/// (`id`, `scope.id` or `resource.id`) will be checked for membership in the `mask`.
-/// This function considers a scope not associated with an ID column (like a scalar)
-/// an invalid argument.
-///
-/// This function expects that if the `IdMask` variant is `Some` or `NotSome` that the
-/// `mask_scope` wil be `Some` to avoid any ambiguity about which Id column to use when
-/// creating the boolean `ScopedValue`.
-fn materialize_id_mask_to_value(
-    mask: IdMask,
-    mask_scope: Option<DataScope>,
-    otap_batch: &OtapArrowRecords,
-    eval_ctx: &EvalContext<'_>,
-) -> Result<Option<ScopedValue>> {
-    let scalar_val = match mask {
-        IdMask::All => Some(true),
-        IdMask::None => Some(false),
-        _ => None,
-    };
-
-    if let Some(scalar_val) = scalar_val {
-        return Ok(Some(ScopedValue::new_scalar(ScalarValue::Boolean(Some(
-            scalar_val,
-        )))));
-    }
-
-    let root_rb = match otap_batch.root_record_batch() {
-        Some(rb) => rb,
-        None => return Ok(None),
-    };
-
-    let missing_dp_error = || {
-        Error::ExecutionError {
-            cause: "missing metric data point type in eval ctx when materializing Id bitmask as scoped value".into()
-        }
-    };
-
-    let (id_col, result_scope) = match mask_scope {
-        None => {
-            Err(Error::ExecutionError {
-                cause: "cannot materialize value from ID mask of variant Some/NotSome without specified data scope".into()
-            })
-        }
-        Some(DataScope::StaticScalar) => {
-            Err(Error::ExecutionError {
-                cause: "invalid scalar scope encountered when materializing expression value from bitmap".into(),
-            })
-        }
-        Some(DataScope::Attribute(attrs_id, _, _)) | Some(DataScope::AttributesAll(attrs_id)) => {
-            match attrs_id {
-                AttributesIdentifier::Record => {
-                    Ok((root_rb.column_by_name(consts::ID), DataScope::Record))
-                }
-                AttributesIdentifier::NonRecord(payload_type) => Ok((
-                    match payload_type {
-                        ArrowPayloadType::ResourceAttrs => {
-                            get_optional_array_from_struct_array_from_record_batch(
-                                root_rb,
-                                consts::RESOURCE,
-                                consts::ID,
-                            )?
-                        }
-                        ArrowPayloadType::ScopeAttrs => {
-                            get_optional_array_from_struct_array_from_record_batch(
-                                root_rb,
-                                consts::SCOPE,
-                                consts::ID,
-                            )?
-                        }
-                        other => {
-                            return Err(Error::ExecutionError {
-                                cause: format!("invalid payload type from IdMask scope: {other:?}"),
-                            });
-                        }
-                    },
-                    DataScope::Record,
-                )),
-            }
-        }
-        Some(DataScope::Record) | Some(DataScope::Parent(_)) => {
-            // In data-point context, use the data-point batch's ID column;
-            // otherwise use the root batch's ID column.
-            let id_col = if eval_ctx.data_point_type.is_some() {
-                let dp_type = eval_ctx.data_point_type.as_ref().ok_or_else(missing_dp_error)?;
-                otap_batch.get(dp_type.payload_type()).and_then(|rb: &RecordBatch| {
-                    rb.column_by_name(consts::ID)
-                })
-            } else {
-                root_rb.column_by_name(consts::ID)
-            };
-            Ok((id_col, DataScope::Record))
-        }
-    }?;
-
-    let selection_vec = match id_col {
-        Some(id_col) => selection_vec_for_ids(id_col, &mask)?,
-        None => {
-            // This shouldn't happen, unless we somehow got an invalid batch. Basically it
-            // means we did some filtering on a child batch that was present, but there is
-            // no ID column to join with it
-            return Err(Error::InvalidPipelineError {
-                cause:
-                    "materialize_id_mask_to_value expected id column for materializing id bitmap"
-                        .into(),
-                query_location: None,
-            });
-        }
-    };
-
-    let result_rb = match result_scope {
-        DataScope::Record | DataScope::Parent(_) => {
-            if let Some(dp_type) = eval_ctx.data_point_type.as_ref() {
-                otap_batch.get(dp_type.payload_type()).unwrap_or(root_rb)
-            } else {
-                root_rb
-            }
-        }
-        DataScope::Attribute(_, _, _) | DataScope::AttributesAll(_) | DataScope::StaticScalar => {
-            return Err(Error::ExecutionError {
-                cause: "unexpected scope for IdMask materialization".into(),
-            });
-        }
-    };
-
-    Ok(Some(ScopedValue::new(
-        ColumnarValue::Array(Arc::new(selection_vec)),
-        result_scope,
-        result_rb,
-    )))
-}
-
-/// Creates a [`BooleanArray`] containing `true` in positions where some element of the ID column
-/// is present in the [`IdMask`]. This returns `Err` if the passed `id_col` is not a known array
-/// type used by OTAP for ID columns (`u16`, `u32` or `Dict<u8/u16, u32>`).
-fn selection_vec_for_ids(id_col: &ArrayRef, selected_ids: &IdMask) -> Result<BooleanArray> {
-    match id_col.data_type() {
-        DataType::UInt16 => {
-            let id_col = id_col.as_primitive::<UInt16Type>();
-            Ok(selection_vec_from_id_iter(
-                id_col.iter().map(|i| i.map(|i| i as u32)),
-                selected_ids,
-            ))
-        }
-        DataType::UInt32 => {
-            let id_col = id_col.as_primitive::<UInt32Type>();
-            Ok(selection_vec_from_id_iter(id_col.iter(), selected_ids))
-        }
-        DataType::Dictionary(k, _) => match k.as_ref() {
-            DataType::UInt8 => {
-                let dict_arr = id_col.as_dictionary::<UInt8Type>();
-                let Some(typed_dict) = dict_arr.downcast_dict::<UInt32Array>() else {
-                    return Err(otel_arrow_dfe_pdata::error::Error::InvalidIdColumnType {
-                        data_type: id_col.data_type().clone(),
-                    }
-                    .into());
-                };
-                Ok(selection_vec_from_id_iter(
-                    typed_dict.into_iter(),
-                    selected_ids,
-                ))
-            }
-            DataType::UInt16 => {
-                let dict_arr = id_col.as_dictionary::<UInt16Type>();
-                let Some(typed_dict) = dict_arr.downcast_dict::<UInt32Array>() else {
-                    return Err(otel_arrow_dfe_pdata::error::Error::InvalidIdColumnType {
-                        data_type: id_col.data_type().clone(),
-                    }
-                    .into());
-                };
-                Ok(selection_vec_from_id_iter(
-                    typed_dict.into_iter(),
-                    selected_ids,
-                ))
-            }
-            _ => Err(otel_arrow_dfe_pdata::error::Error::InvalidIdColumnType {
-                data_type: id_col.data_type().clone(),
-            }
-            .into()),
-        },
-        _ => Err(otel_arrow_dfe_pdata::error::Error::InvalidIdColumnType {
-            data_type: id_col.data_type().clone(),
-        }
-        .into()),
-    }
-}
-
-/// Creates a [`BooleanArray`] containing `true` in positions where some element of the ID iterator
-/// is present in the [`IdMask`].
-fn selection_vec_from_id_iter<I: ExactSizeIterator<Item = Option<u32>>>(
-    id_iter: I,
-    selected_ids: &IdMask,
-) -> BooleanArray {
-    // For NotSome masks, a null ID means "no attributes exist for this row",
-    // which means the row is NOT in the bitmap -- so it passes.
-    // For Some masks, null ID means no match.
-    let null_id_passes = matches!(selected_ids, IdMask::NotSome(_));
-
-    let mut builder = BooleanBufferBuilder::new(id_iter.len());
-    let mut segment_val = false;
-    let mut segment_len = 0usize;
-
-    for id in id_iter {
-        let row_val = match id {
-            Some(id) => selected_ids.contains(id),
-            None => null_id_passes,
-        };
-
-        if segment_val != row_val {
-            if segment_len > 0 {
-                builder.append_n(segment_len, segment_val);
-            }
-            segment_val = row_val;
-            segment_len = 0;
-        }
-        segment_len += 1;
-    }
-    if segment_len > 0 {
-        builder.append_n(segment_len, segment_val);
-    }
-
-    BooleanArray::new(builder.finish(), None)
 }
 
 /// Filter an attributes RecordBatch by key and project it into the canonical

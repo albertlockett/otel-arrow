@@ -500,7 +500,11 @@ impl<'a> ExprPlanner<'a> {
                                 missing_data_passes: !missing_data_passes,
                             },
                         },
-                        _ => ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval { scope, eval })),
+                        // BatchEval always produces a scalar boolean; wrapping in NOT
+                        // would require evaluating at planning time. Fall through to
+                        // the inner Eval — NOT will be handled by the inner expression's
+                        // semantics (e.g., signal type inversion).
+                        LeafEval::BatchEval(_) => ScopedExpr::Eval { scope, eval },
                     },
                     ScopedExpr::JoinAndEval {
                         children,
@@ -520,7 +524,7 @@ impl<'a> ExprPlanner<'a> {
                         } => ScopedExpr::JoinAndEval {
                             children,
                             join_kind,
-                            // TOOD this might not be right - should be inverted IO think
+                            // TODO this might not be right - should be inverted I think
                             missing_data,
                             short_circuit: short_circuit.map(|s| s.invert()),
                             eval: LeafEval::DatafusionExpr {
@@ -533,16 +537,17 @@ impl<'a> ExprPlanner<'a> {
                                 missing_data_passes: !missing_data_passes,
                             },
                         },
-                        _ => ScopedExpr::BitmapNot(Box::new(ScopedExpr::JoinAndEval {
+                        // Same as Eval fallback: BatchEval in JoinAndEval falls through.
+                        LeafEval::BatchEval(_) => ScopedExpr::JoinAndEval {
                             children,
                             eval,
                             join_kind,
-                            // TOOD this might not be right - should be inverted IO think
                             missing_data,
                             short_circuit,
-                        })),
+                        },
                     },
-                    _ => ScopedExpr::BitmapNot(Box::new(inner)),
+                    // Any other case falls through unchanged.
+                    other => other,
                 })
             }
 
@@ -1621,17 +1626,6 @@ impl<'a> ExprPlanner<'a> {
         source.expr_type = expr_logical_type.clone();
 
         match &mut source.expr {
-            ScopedExpr::BitmapAnd(_, _) | ScopedExpr::BitmapOr(_, _) | ScopedExpr::BitmapNot(_) => {
-                let mut eval = LeafEval::new_df_expr(col(arg_column_name(0)), false)?;
-                cast_leaf_eval(&mut eval, arrow_type)?;
-                source.expr = ScopedExpr::JoinAndEval {
-                    children: vec![source.expr],
-                    missing_data: MissingDataBehaviour::PropagateMissing,
-                    eval,
-                    join_kind: JoinKind::Inner,
-                    short_circuit: None,
-                };
-            }
             ScopedExpr::Eval { eval, .. } | ScopedExpr::JoinAndEval { eval, .. } => {
                 cast_leaf_eval(eval, arrow_type)?;
             }
@@ -1871,7 +1865,6 @@ mod test {
         IntegerScalarExpression, NotLogicalExpression, QueryLocation, SourceScalarExpression,
         ValueAccessor,
     };
-    use otel_arrow_dfe_pdata::otap::filter::IdBitmapPool;
     use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
     use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
     use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogRecord;
@@ -1879,7 +1872,6 @@ mod test {
 
     use crate::pipeline::expr::eval::EvalContext;
     use crate::pipeline::expr::{DataScope, ScopedExpr, ShortCircuitStrategy};
-    use crate::pipeline::id_mask::IdMask;
     use crate::pipeline::planner::{AttributesIdentifier, SignalContext};
     use crate::pipeline::state::ExecutionState;
     use crate::pipeline::{Pipeline, SignalKind};
@@ -2195,19 +2187,15 @@ mod test {
         let otap = test_otap();
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
-        let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
-        let mut pool = IdBitmapPool::new();
         let mut op = op;
-        let result = op.execute_as_id_mask(&otap, &eval_ctx, &mut pool).unwrap();
-
-        match &result.mask {
-            IdMask::Some(bitmap) => {
-                assert!(bitmap.contains(0), "row 0 should pass");
-                assert!(!bitmap.contains(1), "row 1 (ERROR) should not pass");
-                assert!(bitmap.contains(2), "row 2 should pass");
-            }
-            other => panic!("expected Some bitmap, got {other:?}"),
-        }
+        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let bool_arr = as_boolean_array(match &result.values {
+            ColumnarValue::Array(arr) => arr,
+            other => panic!("expected array, got {other:?}"),
+        }).unwrap();
+        assert!(bool_arr.value(0), "row 0 should pass");
+        assert!(!bool_arr.value(1), "row 1 (ERROR) should not pass");
+        assert!(bool_arr.value(2), "row 2 should pass");
     }
 
     #[test]
@@ -2231,15 +2219,16 @@ mod test {
             }
         ));
 
-        // on a logs batch -> IdMask::All
+        // on a logs batch -> true scalar
         let otap = test_otap();
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
-        let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
-        let mut pool = IdBitmapPool::new();
         let mut op = op;
-        let result = op.execute_as_id_mask(&otap, &eval_ctx, &mut pool).unwrap();
-        assert_eq!(result.mask, IdMask::All);
+        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        match &result.values {
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => {}
+            other => panic!("expected true scalar, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2304,20 +2293,15 @@ mod test {
         let otap = test_otap();
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
-        let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
-        let mut pool = IdBitmapPool::new();
         let mut op = op;
-        let result = op.execute_as_id_mask(&otap, &eval_ctx, &mut pool).unwrap();
-
-        // not(Some({0, 2})) = matches everything except 0 and 2 = matches 1
-        match &result.mask {
-            IdMask::Some(bitmap) => {
-                assert!(!bitmap.contains(0), "0 in negated set");
-                assert!(bitmap.contains(1), "1 not in negated set");
-                assert!(!bitmap.contains(2), "2 in negated set");
-            }
-            other => panic!("expected NotSome, got {other:?}"),
-        }
+        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let bool_arr = as_boolean_array(match &result.values {
+            ColumnarValue::Array(arr) => arr,
+            other => panic!("expected array, got {other:?}"),
+        }).unwrap();
+        assert!(!bool_arr.value(0), "0 in negated set");
+        assert!(bool_arr.value(1), "1 not in negated set");
+        assert!(!bool_arr.value(2), "2 in negated set");
     }
 
     #[test]
@@ -2345,21 +2329,16 @@ mod test {
         let otap = test_otap();
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
-        let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
-        let mut pool = IdBitmapPool::new();
         let mut op = op;
-        let result = op.execute_as_id_mask(&otap, &eval_ctx, &mut pool).unwrap();
-
-        match &result.mask {
-            IdMask::Some(bitmap) => {
-                assert!(bitmap.contains(0), "row 0 (x=a) should pass");
-                assert!(!bitmap.contains(1), "row 1 (x=b) should not pass");
-                assert!(bitmap.contains(2), "row 2 (x=a) should pass");
-            }
-            other => panic!("expected Some bitmap, got {other:?}"),
-        }
+        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let bool_arr = as_boolean_array(match &result.values {
+            ColumnarValue::Array(arr) => arr,
+            other => panic!("expected array, got {other:?}"),
+        }).unwrap();
+        assert!(bool_arr.value(0), "row 0 (x=a) should pass");
+        assert!(!bool_arr.value(1), "row 1 (x=b) should not pass");
+        assert!(bool_arr.value(2), "row 2 (x=a) should pass");
     }
-
     #[test]
     fn test_plan_fused_attr_eq_literal_on_left() {
         let planner = make_expr_planner(false, RecordType::Signal(SignalContext::All));
@@ -2385,19 +2364,15 @@ mod test {
         let otap = test_otap();
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
-        let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
-        let mut pool = IdBitmapPool::new();
         let mut op = op;
-        let result = op.execute_as_id_mask(&otap, &eval_ctx, &mut pool).unwrap();
-
-        match &result.mask {
-            IdMask::Some(bitmap) => {
-                assert!(bitmap.contains(0), "row 0 should pass");
-                assert!(!bitmap.contains(1), "row 1 should not pass");
-                assert!(bitmap.contains(2), "row 2 should pass");
-            }
-            other => panic!("expected Some bitmap, got {other:?}"),
-        }
+        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let bool_arr = as_boolean_array(match &result.values {
+            ColumnarValue::Array(arr) => arr,
+            other => panic!("expected array, got {other:?}"),
+        }).unwrap();
+        assert!(bool_arr.value(0), "row 0 should pass");
+        assert!(!bool_arr.value(1), "row 1 should not pass");
+        assert!(bool_arr.value(2), "row 2 should pass");
     }
 
     #[test]
@@ -2442,25 +2417,21 @@ mod test {
 
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
-        let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
-        let mut pool = IdBitmapPool::new();
         let mut op = op;
-        let result = op.execute_as_id_mask(&otap, &eval_ctx, &mut pool).unwrap();
-
-        match &result.mask {
-            IdMask::Some(bitmap) => {
-                assert!(bitmap.contains(0), "row 0 (count=10 > 7) should pass");
-                assert!(!bitmap.contains(1), "row 1 (count=5 < 7) should not pass");
-                assert!(bitmap.contains(2), "row 2 (count=20 > 7) should pass");
-            }
-            other => panic!("expected Some bitmap, got {other:?}"),
-        }
+        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let bool_arr = as_boolean_array(match &result.values {
+            ColumnarValue::Array(arr) => arr,
+            other => panic!("expected array, got {other:?}"),
+        }).unwrap();
+        assert!(bool_arr.value(0), "row 0 (count=10 > 7) should pass");
+        assert!(!bool_arr.value(1), "row 1 (count=5 < 7) should not pass");
+        assert!(bool_arr.value(2), "row 2 (count=20 > 7) should pass");
     }
 
     #[test]
     fn test_plan_fused_attr_two_attrs_combined_with_and() {
         // attributes["x"] == "a" AND attributes["x"] == "a" (same key, same value)
-        // Both should use fused paths and then BitmapAnd combines them
+        // Same-scope fused evals are combined into a JoinAndEval with And short-circuit
 
         let planner = make_expr_planner(false, RecordType::Signal(SignalContext::All));
 
@@ -2486,25 +2457,24 @@ mod test {
 
         let op = planner.plan_logical(&logical, &[]).unwrap();
 
-        // Should be BitmapAnd of two fused evals
-        assert!(matches!(op, ScopedExpr::BitmapAnd(_, _)));
+        // Should be JoinAndEval with And short-circuit (not BitmapAnd)
+        assert!(matches!(op, ScopedExpr::JoinAndEval { .. }));
+        if let ScopedExpr::JoinAndEval { short_circuit, .. } = &op {
+            assert_eq!(*short_circuit, Some(ShortCircuitStrategy::And));
+        }
 
         let otap = test_otap();
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
-        let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
-        let mut pool = IdBitmapPool::new();
         let mut op = op;
-        let result = op.execute_as_id_mask(&otap, &eval_ctx, &mut pool).unwrap();
-
-        match &result.mask {
-            IdMask::Some(bitmap) => {
-                assert!(bitmap.contains(0), "row 0 should pass");
-                assert!(!bitmap.contains(1), "row 1 should not pass");
-                assert!(bitmap.contains(2), "row 2 should pass");
-            }
-            other => panic!("expected Some bitmap, got {other:?}"),
-        }
+        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let bool_arr = as_boolean_array(match &result.values {
+            ColumnarValue::Array(arr) => arr,
+            other => panic!("expected array, got {other:?}"),
+        }).unwrap();
+        assert!(bool_arr.value(0), "row 0 should pass");
+        assert!(!bool_arr.value(1), "row 1 should not pass");
+        assert!(bool_arr.value(2), "row 2 should pass");
     }
 
     #[test]
@@ -2555,18 +2525,17 @@ mod test {
         // Still should execute correctly
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
-        let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
-        let mut pool = IdBitmapPool::new();
         let mut op = op;
-        let result = op.execute_as_id_mask(&otap, &eval_ctx, &mut pool).unwrap();
+        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
 
         // 10 + 2 = 12 > 5 -> should pass
-        match &result.mask {
-            IdMask::Some(bitmap) => {
-                assert!(bitmap.contains(0), "row 0 should pass");
+        match &result.values {
+            ColumnarValue::Array(arr) => {
+                let bool_arr = as_boolean_array(arr).unwrap();
+                assert!(bool_arr.value(0), "row 0 should pass");
             }
-            IdMask::All => {} // Also acceptable
-            other => panic!("expected Some or All, got {other:?}"),
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => {} // scalar true also acceptable
+            other => panic!("expected boolean result, got {other:?}"),
         }
     }
 

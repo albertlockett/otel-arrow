@@ -2372,13 +2372,6 @@ fn validate_expr_cardinality(
                 validate_expr_cardinality(dest_attrs_id, dest_query_location, child)?;
             }
         }
-        ScopedExpr::BitmapAnd(left, right) | ScopedExpr::BitmapOr(left, right) => {
-            validate_expr_cardinality(dest_attrs_id, dest_query_location, left)?;
-            validate_expr_cardinality(dest_attrs_id, dest_query_location, right)?;
-        }
-        ScopedExpr::BitmapNot(child) => {
-            validate_expr_cardinality(dest_attrs_id, dest_query_location, child)?;
-        }
     }
 
     Ok(())
@@ -2482,21 +2475,6 @@ fn validate_struct_col_assign_cardinality(
                     query_location: dest_query_location.cloned(),
                 });
             }
-        }
-        ScopedExpr::BitmapAnd(left, right) | ScopedExpr::BitmapOr(left, right) => {
-            validate_struct_col_assign_cardinality(
-                dest_struct_name,
-                dest_query_location,
-                left.as_ref(),
-            )?;
-            validate_struct_col_assign_cardinality(
-                dest_struct_name,
-                dest_query_location,
-                right.as_ref(),
-            )?;
-        }
-        ScopedExpr::BitmapNot(inverted) => {
-            validate_struct_col_assign_cardinality(dest_struct_name, dest_query_location, inverted)?
         }
         ScopedExpr::JoinAndEval { children, .. } => {
             for child in children {
