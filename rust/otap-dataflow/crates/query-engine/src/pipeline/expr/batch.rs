@@ -29,6 +29,26 @@ pub(crate) trait BatchEval: std::fmt::Debug {
     ) -> Result<Option<ScalarValue>>;
 }
 
+/// Wraps a `BatchEval` predicate and inverts its boolean result.
+///
+/// Used by the NOT planner to handle `NOT(BatchEval(...))` expressions.
+#[derive(Debug)]
+pub(crate) struct NotBatchEval(pub(crate) Box<dyn BatchEval>);
+
+impl BatchEval for NotBatchEval {
+    fn evaluate(
+        &self,
+        otap_batch: &OtapArrowRecords,
+        eval_ctx: &EvalContext<'_>,
+    ) -> Result<Option<ScalarValue>> {
+        let inner = self.0.evaluate(otap_batch, eval_ctx)?;
+        Ok(inner.map(|v| match v {
+            ScalarValue::Boolean(Some(b)) => ScalarValue::Boolean(Some(!b)),
+            other => todo!("handle non-boolean BatchEval result: {other:?}"),
+        }))
+    }
+}
+
 /// Checks whether the batch contains a specific signal type.
 #[derive(Debug)]
 pub(crate) struct SignalTypePredicate {

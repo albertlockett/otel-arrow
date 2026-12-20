@@ -41,6 +41,7 @@ use crate::pipeline::expr::types::{
     ExprLogicalType, attribute_field_type, cast_expr, coerce_arithmetic, data_point_field_type,
     nested_struct_field_type, root_field_type,
 };
+use crate::pipeline::expr::batch::NotBatchEval;
 use crate::pipeline::expr::{
     DataScope, JoinKind, LeafEval, MissingDataBehaviour, RootParentStruct, ScopedExpr,
     ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
@@ -500,11 +501,12 @@ impl<'a> ExprPlanner<'a> {
                                 missing_data_passes: !missing_data_passes,
                             },
                         },
-                        // BatchEval always produces a scalar boolean; wrapping in NOT
-                        // would require evaluating at planning time. Fall through to
-                        // the inner Eval — NOT will be handled by the inner expression's
-                        // semantics (e.g., signal type inversion).
-                        LeafEval::BatchEval(_) => ScopedExpr::Eval { scope, eval },
+                        // BatchEval always produces a scalar boolean; wrap it in
+                        // NotBatchEval to invert the result at evaluation time.
+                        LeafEval::BatchEval(pred) => ScopedExpr::Eval {
+                            scope,
+                            eval: LeafEval::BatchEval(Box::new(NotBatchEval(pred))),
+                        },
                     },
                     ScopedExpr::JoinAndEval {
                         children,
@@ -537,17 +539,15 @@ impl<'a> ExprPlanner<'a> {
                                 missing_data_passes: !missing_data_passes,
                             },
                         },
-                        // Same as Eval fallback: BatchEval in JoinAndEval falls through.
-                        LeafEval::BatchEval(_) => ScopedExpr::JoinAndEval {
+                        // BatchEval in JoinAndEval: wrap in NotBatchEval to invert the scalar boolean.
+                        LeafEval::BatchEval(pred) => ScopedExpr::JoinAndEval {
                             children,
-                            eval,
+                            eval: LeafEval::BatchEval(Box::new(NotBatchEval(pred))),
                             join_kind,
                             missing_data,
                             short_circuit,
                         },
                     },
-                    // Any other case falls through unchanged.
-                    other => other,
                 })
             }
 
