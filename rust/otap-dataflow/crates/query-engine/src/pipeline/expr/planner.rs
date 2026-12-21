@@ -12,7 +12,7 @@ use arrow::datatypes::DataType;
 use datafusion::functions::core::coalesce::CoalesceFunc;
 use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::string::{concat, concat_ws, replace};
-use datafusion::logical_expr::ScalarUDFImpl;
+use datafusion::logical_expr::{cast, ScalarUDFImpl};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, ScalarUDF, col, lit, not};
@@ -782,8 +782,12 @@ impl<'a> ExprPlanner<'a> {
             .map(|i| col(arg_column_name(i)))
             .collect();
 
-        let logical_expr =
+        let mut logical_expr =
             Expr::ScalarFunction(ScalarFunction::new_udf(df_udf.scalar_udf, arg_col_exprs));
+
+        if let Some(data_type) = df_udf.cast_result_to {
+            logical_expr = cast(logical_expr, data_type);
+        }
 
         let expr = ScopedExpr::JoinAndEval {
             children,
