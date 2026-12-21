@@ -930,7 +930,7 @@ impl<'a> ExprPlanner<'a> {
             children,
             eval: LeafEval::new_df_expr(
                 Expr::ScalarFunction(ScalarFunction::new_udf(replace(), arg_col_exprs)),
-                false,
+                true,
             )?,
             join_kind: JoinKind::Inner,
             missing_data: MissingDataBehaviour::PropagateMissing,
