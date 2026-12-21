@@ -476,13 +476,17 @@ impl PipelineStage for ConditionalPipelineStage {
             let predicate_selection_vec = {
                 let iter_eval_ctx =
                     EvalContext::new_for_attributes(attrs_id, session_ctx, exec_state);
-                let Some(predicate_result) =
-                    branch.condition.execute_as_value(&otap_batch, &iter_eval_ctx)?
+                let Some(predicate_result) = branch
+                    .condition
+                    .execute_as_value(&otap_batch, &iter_eval_ctx)?
                 else {
                     // Missing data — treat as no match (selection vector is all false)
                     continue;
                 };
-                scoped_value_to_boolean_array(predicate_result.values, attrs_record_batch.num_rows())?
+                scoped_value_to_boolean_array(
+                    predicate_result.values,
+                    attrs_record_batch.num_rows(),
+                )?
             };
 
             // select only the rows that match this branch AND were not already selected

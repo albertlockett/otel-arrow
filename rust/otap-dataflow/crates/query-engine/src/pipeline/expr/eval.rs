@@ -990,12 +990,7 @@ pub fn align_attrs_to_record(
     eval_ctx: &EvalContext<'_>,
 ) -> Result<ScopedValue> {
     match attrs_id {
-        // Non-record (resource/scope) attributes in a data-point context: align to data-point
-        // row order. For Attribute scope, the ChildRecordToNonRecordAttrsJoin handles the
-        // two-hop join directly. For AttributesAll scope (fused predicate results), we first
-        // align to the root batch then to data points, since the AttributesAllSelectionVecJoin
-        // only knows how to align against root records.
-        AttributesIdentifier::NonRecord(_) if eval_ctx.data_point_type.is_some() => {
+        AttributesIdentifier::NonRecord(_) => {
             let data_points_rb = eval_ctx
                 .data_point_type
                 .as_ref()
@@ -1004,6 +999,11 @@ pub fn align_attrs_to_record(
 
             match (&data_points_rb, &root_rb) {
                 (Some(dp_rb), Some(root_rb)) => {
+                    // Non-record (resource/scope) attributes in a data-point context: align to data-point
+                    // row order. For Attribute scope, the ChildRecordToNonRecordAttrsJoin handles the
+                    // two-hop join directly. For AttributesAll scope (fused predicate results), we first
+                    // align to the root batch then to data points, since the AttributesAllSelectionVecJoin
+                    // only knows how to align against root records.
                     if matches!(value.scope, DataScope::AttributesAll(_)) {
                         // Two-step: AttributesAll -> root -> data points
                         let root_aligned = align_value_to_record(
@@ -1031,32 +1031,23 @@ pub fn align_attrs_to_record(
                         )
                     }
                 }
-                _ => Ok(value),
-            }
-        }
-        AttributesIdentifier::Record => {
-            if let Some(root_rb) = otap_batch.root_record_batch() {
-                align_value_to_record(
+                (_, Some(root_rb)) if eval_ctx.data_point_type.is_none() => align_value_to_record(
                     value,
                     Rc::new(DataScope::Record),
                     root_rb,
                     otap_batch,
                     eval_ctx,
-                )
-            } else {
-                Ok(value)
+                ),
+                _ => Ok(value),
             }
         }
-        AttributesIdentifier::NonRecord(_) => {
-            if let Some(data_points_rb) = eval_ctx
-                .data_point_type
-                .as_ref()
-                .and_then(|dp_type| otap_batch.get(dp_type.payload_type()))
-            {
+        AttributesIdentifier::Record => {
+            let record_payload_type = eval_ctx.payload_type(otap_batch);
+            if let Some(record_rb) = otap_batch.get(record_payload_type) {
                 align_value_to_record(
                     value,
                     Rc::new(DataScope::Record),
-                    data_points_rb,
+                    record_rb,
                     otap_batch,
                     eval_ctx,
                 )

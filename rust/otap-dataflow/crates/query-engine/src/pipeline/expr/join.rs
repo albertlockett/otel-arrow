@@ -2052,8 +2052,8 @@ impl RecordToNonRootAttrsJoin {
 impl JoinExec for RecordToNonRootAttrsJoin {
     fn rows_to_take(
         &self,
-        left: &JoinInput,      // destination: has dest attrs parent_ids
-        right: &JoinInput,     // source: record batch with resource/scope IDs
+        left: &JoinInput,  // destination: has dest attrs parent_ids
+        right: &JoinInput, // source: record batch with resource/scope IDs
         _otap_batch: &OtapArrowRecords,
     ) -> Result<Int32Array> {
         // Build lookup: resource/scope_id -> first index in record batch
@@ -2094,7 +2094,9 @@ impl JoinExec for RecordToNonRootAttrsJoin {
         otap_batch: &OtapArrowRecords,
     ) -> Result<RecordBatch> {
         let to_take = self.rows_to_take(left, right, otap_batch)?;
-        let right_values = right.values.to_array(right.ids.as_ref().map(|c| c.len()).unwrap_or(1))?;
+        let right_values = right
+            .values
+            .to_array(right.ids.as_ref().map(|c| c.len()).unwrap_or(1))?;
         let joined_arr = take(&right_values, &to_take, None)?;
         to_join_result(left, joined_arr)
     }

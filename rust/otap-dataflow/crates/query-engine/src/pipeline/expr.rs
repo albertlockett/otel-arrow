@@ -337,7 +337,6 @@ pub(crate) enum ScopedExpr {
         /// - `Or`: short-circuits to all-true when any child is all-true.
         short_circuit: Option<ShortCircuitStrategy>,
     },
-
 }
 
 /// TODO: commentary
@@ -711,7 +710,10 @@ mod test {
         let mut op = signal_type_eval(SignalType::Logs);
 
         // execute_as_value: should return true scalar
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         match &result.values {
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => {}
             other => panic!("expected true scalar, got {other:?}"),
@@ -727,7 +729,10 @@ mod test {
         // checking for Traces on a Logs batch -> false
         let mut op = signal_type_eval(SignalType::Traces);
 
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         match &result.values {
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(false))) => {}
             other => panic!("expected false scalar, got {other:?}"),
@@ -826,7 +831,10 @@ mod test {
             .unwrap(),
         };
 
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         assert_eq!(result.scope, DataScope::Record);
         let bool_arr = as_bool_arr(&result);
         assert_eq!(bool_arr.len(), 3);
@@ -855,14 +863,14 @@ mod test {
             join_kind: JoinKind::Outer,
             missing_data: MissingDataBehaviour::Project(ScalarValue::Boolean(Some(false))),
             short_circuit: Some(ShortCircuitStrategy::Or),
-            eval: LeafEval::new_df_expr(
-                col(arg_column_name(0)).or(col(arg_column_name(1))),
-                false,
-            )
-            .unwrap(),
+            eval: LeafEval::new_df_expr(col(arg_column_name(0)).or(col(arg_column_name(1))), false)
+                .unwrap(),
         };
 
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         let bool_arr = as_bool_arr(&result);
         assert_eq!(bool_arr.len(), 3);
         assert!(bool_arr.value(0));
@@ -880,14 +888,14 @@ mod test {
         // NOT(severity_text == "WARN")
         let mut op = ScopedExpr::Eval {
             scope: DataScope::Record,
-            eval: LeafEval::new_df_expr(
-                not(col(consts::SEVERITY_TEXT).eq(lit("WARN"))),
-                false,
-            )
-            .unwrap(),
+            eval: LeafEval::new_df_expr(not(col(consts::SEVERITY_TEXT).eq(lit("WARN"))), false)
+                .unwrap(),
         };
 
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         let bool_arr = as_bool_arr(&result);
         assert_eq!(bool_arr.len(), 3);
         assert!(!bool_arr.value(0));
@@ -932,7 +940,10 @@ mod test {
             .unwrap(),
         };
 
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         let bool_arr = as_bool_arr(&result);
         assert_eq!(bool_arr.len(), 3);
         assert!(bool_arr.value(0), "row 0 should match");

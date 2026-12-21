@@ -12,10 +12,10 @@ use arrow::datatypes::DataType;
 use datafusion::functions::core::coalesce::CoalesceFunc;
 use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::string::{concat, concat_ws, replace};
-use datafusion::logical_expr::{cast, ScalarUDFImpl};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, ScalarUDF, col, lit, not};
+use datafusion::logical_expr::{ScalarUDFImpl, cast};
 use datafusion::scalar::ScalarValue;
 use otel_arrow_contrib_data_engine_expressions::{
     BinaryMathematicalScalarExpression, BooleanValue, CaptureTextScalarExpression,
@@ -33,6 +33,7 @@ use otel_arrow_dfe_pdata::schema::{UTC_TIME_ZONE, consts};
 use regex::Regex;
 
 use crate::error::{Error, Result};
+use crate::pipeline::expr::batch::NotBatchEval;
 use crate::pipeline::expr::batch::SignalTypePredicate;
 use crate::pipeline::expr::planner::func::{
     BatchEvalFuncDef, DataFusionFunctionDef, FunctionDefinition,
@@ -41,7 +42,6 @@ use crate::pipeline::expr::types::{
     ExprLogicalType, attribute_field_type, cast_expr, coerce_arithmetic, data_point_field_type,
     nested_struct_field_type, root_field_type,
 };
-use crate::pipeline::expr::batch::NotBatchEval;
 use crate::pipeline::expr::{
     DataScope, JoinKind, LeafEval, MissingDataBehaviour, RootParentStruct, ScopedExpr,
     ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
@@ -2202,11 +2202,15 @@ mod test {
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
         let mut op = op;
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         let bool_arr = as_boolean_array(match &result.values {
             ColumnarValue::Array(arr) => arr,
             other => panic!("expected array, got {other:?}"),
-        }).unwrap();
+        })
+        .unwrap();
         assert!(bool_arr.value(0), "row 0 should pass");
         assert!(!bool_arr.value(1), "row 1 (ERROR) should not pass");
         assert!(bool_arr.value(2), "row 2 should pass");
@@ -2238,7 +2242,10 @@ mod test {
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
         let mut op = op;
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         match &result.values {
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => {}
             other => panic!("expected true scalar, got {other:?}"),
@@ -2308,11 +2315,15 @@ mod test {
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
         let mut op = op;
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         let bool_arr = as_boolean_array(match &result.values {
             ColumnarValue::Array(arr) => arr,
             other => panic!("expected array, got {other:?}"),
-        }).unwrap();
+        })
+        .unwrap();
         assert!(!bool_arr.value(0), "0 in negated set");
         assert!(bool_arr.value(1), "1 not in negated set");
         assert!(!bool_arr.value(2), "2 in negated set");
@@ -2344,11 +2355,15 @@ mod test {
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
         let mut op = op;
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         let bool_arr = as_boolean_array(match &result.values {
             ColumnarValue::Array(arr) => arr,
             other => panic!("expected array, got {other:?}"),
-        }).unwrap();
+        })
+        .unwrap();
         assert!(bool_arr.value(0), "row 0 (x=a) should pass");
         assert!(!bool_arr.value(1), "row 1 (x=b) should not pass");
         assert!(bool_arr.value(2), "row 2 (x=a) should pass");
@@ -2379,11 +2394,15 @@ mod test {
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
         let mut op = op;
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         let bool_arr = as_boolean_array(match &result.values {
             ColumnarValue::Array(arr) => arr,
             other => panic!("expected array, got {other:?}"),
-        }).unwrap();
+        })
+        .unwrap();
         assert!(bool_arr.value(0), "row 0 should pass");
         assert!(!bool_arr.value(1), "row 1 should not pass");
         assert!(bool_arr.value(2), "row 2 should pass");
@@ -2432,11 +2451,15 @@ mod test {
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
         let mut op = op;
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         let bool_arr = as_boolean_array(match &result.values {
             ColumnarValue::Array(arr) => arr,
             other => panic!("expected array, got {other:?}"),
-        }).unwrap();
+        })
+        .unwrap();
         assert!(bool_arr.value(0), "row 0 (count=10 > 7) should pass");
         assert!(!bool_arr.value(1), "row 1 (count=5 < 7) should not pass");
         assert!(bool_arr.value(2), "row 2 (count=20 > 7) should pass");
@@ -2481,11 +2504,15 @@ mod test {
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
         let mut op = op;
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
         let bool_arr = as_boolean_array(match &result.values {
             ColumnarValue::Array(arr) => arr,
             other => panic!("expected array, got {other:?}"),
-        }).unwrap();
+        })
+        .unwrap();
         assert!(bool_arr.value(0), "row 0 should pass");
         assert!(!bool_arr.value(1), "row 1 should not pass");
         assert!(bool_arr.value(2), "row 2 should pass");
@@ -2540,7 +2567,10 @@ mod test {
         let session_ctx = Pipeline::create_session_context();
         let exec_state = ExecutionState::default();
         let mut op = op;
-        let result = op.execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state)).unwrap().unwrap();
+        let result = op
+            .execute_as_value(&otap, &EvalContext::new(&session_ctx, &exec_state))
+            .unwrap()
+            .unwrap();
 
         // 10 + 2 = 12 > 5 -> should pass
         match &result.values {

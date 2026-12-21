@@ -738,12 +738,12 @@ impl AssignPipelineStage {
                         }
                         AttributesIdentifier::NonRecord(pt) => {
                             let id_col = match pt {
-                                ArrowPayloadType::ResourceAttrs => {
-                                    RecordToNonRootAttrsJoin::new(RecordToNonRootAttrsIdColumn::Resource)
-                                }
-                                ArrowPayloadType::ScopeAttrs => {
-                                    RecordToNonRootAttrsJoin::new(RecordToNonRootAttrsIdColumn::Scope)
-                                }
+                                ArrowPayloadType::ResourceAttrs => RecordToNonRootAttrsJoin::new(
+                                    RecordToNonRootAttrsIdColumn::Resource,
+                                ),
+                                ArrowPayloadType::ScopeAttrs => RecordToNonRootAttrsJoin::new(
+                                    RecordToNonRootAttrsIdColumn::Scope,
+                                ),
                                 other => {
                                     return Err(Error::ExecutionError {
                                         cause: format!(
@@ -755,8 +755,11 @@ impl AssignPipelineStage {
                             id_col.rows_to_take(left_join_input, &eval_result, otap_batch)?
                         }
                     },
-                    DataScope::Parent(_) => RecordAttrsToRecordJoin::new()
-                        .rows_to_take(left_join_input, &eval_result, otap_batch)?,
+                    DataScope::Parent(_) => RecordAttrsToRecordJoin::new().rows_to_take(
+                        left_join_input,
+                        &eval_result,
+                        otap_batch,
+                    )?,
                     DataScope::StaticScalar => {
                         // safety: if the data scope was scalar, the result would have also been a
                         // Scalar which would have been handled above where we checked the
@@ -2332,7 +2335,10 @@ fn validate_expr_cardinality(
                 // Parent(Scope): valid for ScopeAttrs only.
                 DataScope::Parent(source_parent) => match (source_parent, dest_attrs_id) {
                     (RootParentStruct::Resource, AttributesIdentifier::NonRecord(pt)) => {
-                        matches!(pt, ArrowPayloadType::ResourceAttrs | ArrowPayloadType::ScopeAttrs)
+                        matches!(
+                            pt,
+                            ArrowPayloadType::ResourceAttrs | ArrowPayloadType::ScopeAttrs
+                        )
                     }
                     (RootParentStruct::Scope, AttributesIdentifier::NonRecord(pt)) => {
                         matches!(pt, ArrowPayloadType::ScopeAttrs)
@@ -2427,8 +2433,7 @@ fn detect_parent_struct_column(expr: &Expr) -> Option<RootParentStruct> {
             None
         }
         Expr::BinaryExpr(be) => {
-            detect_parent_struct_column(&be.left)
-                .or_else(|| detect_parent_struct_column(&be.right))
+            detect_parent_struct_column(&be.left).or_else(|| detect_parent_struct_column(&be.right))
         }
         Expr::Cast(cast) => detect_parent_struct_column(&cast.expr),
         Expr::Not(inner) | Expr::Negative(inner) | Expr::IsNull(inner) => {
@@ -3182,7 +3187,7 @@ mod test {
                     InstrumentationScope::build()
                         .attributes(vec![KeyValue::new("attr1", AnyValue::new_string("a"))])
                         .finish(),
-                    vec![LogRecord::build().finish()],
+                    vec![LogRecord::build().finish(), LogRecord::build().finish()],
                 ),
                 ScopeLogs::new(
                     InstrumentationScope::build()
@@ -3200,8 +3205,9 @@ mod test {
         .await;
 
         let logs_records = result.resource_logs[0].scope_logs[0].log_records.clone();
-        assert_eq!(logs_records.len(), 1);
+        assert_eq!(logs_records.len(), 2);
         assert_eq!(logs_records[0].event_name, "a");
+        assert_eq!(logs_records[1].event_name, "a");
         let logs_records = result.resource_logs[0].scope_logs[1].log_records.clone();
         assert_eq!(logs_records.len(), 1);
         assert_eq!(logs_records[0].event_name, "b");
@@ -7176,9 +7182,8 @@ mod test {
         let err = pipeline.execute(input.clone()).await.unwrap_err();
         let err_msg = err.to_string();
         assert!(
-            err_msg.contains(
-                "cannot assign data scope Record to attributes NonRecord(ResourceAttrs)"
-            ),
+            err_msg
+                .contains("cannot assign data scope Record to attributes NonRecord(ResourceAttrs)"),
             "unexpected error message {}",
             err_msg
         );
@@ -7236,9 +7241,7 @@ mod test {
         let err = pipeline.execute(input.clone()).await.unwrap_err();
         let err_msg = err.to_string();
         assert!(
-            err_msg.contains(
-                "cannot assign data scope Record to attributes NonRecord(ScopeAttrs)"
-            ),
+            err_msg.contains("cannot assign data scope Record to attributes NonRecord(ScopeAttrs)"),
             "unexpected error message {}",
             err_msg
         );
