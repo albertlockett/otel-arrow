@@ -48,7 +48,7 @@ use crate::pipeline::expr::{
 };
 use crate::pipeline::functions::compare::CompareFunc;
 use crate::pipeline::functions::expr_fn::contains;
-use crate::pipeline::functions::is_type::IsTypeFunc;
+use crate::pipeline::functions::is_type::{self, IsTypeFunc};
 use crate::pipeline::functions::regex_match::RegexMatchFunc;
 use crate::pipeline::functions::{arity_range, regexp_substr, substring};
 use crate::pipeline::planner::{ColumnAccessor, RecordType};
@@ -1519,31 +1519,45 @@ impl<'a> ExprPlanner<'a> {
                         eval: LeafEval::new_df_expr(lit(false), false)?,
                     }));
                 }
-
-                // dynamic type check using IsTypeFunc UDF
-                let scope = expr_source
-                    .expr
-                    .eval_scope()
-                    .cloned()
-                    .unwrap_or(DataScope::Record);
-                let source_expr = expr_source.expr.into_df_eval_expr().ok_or_else(|| {
-                    Error::InvalidPipelineError {
-                        cause: "invalid input to type check".into(),
-                        query_location: None,
-                    }
-                })?;
-
                 let is_type_expr = Expr::ScalarFunction(ScalarFunction::new_udf(
                     Arc::new(ScalarUDF::new_from_shared_impl(Arc::new(IsTypeFunc::new(
                         expected_type,
                     )))),
-                    vec![source_expr],
+                    vec![col(arg_column_name(0))],
                 ));
 
-                Ok(Some(ScopedExpr::Eval {
-                    scope,
+                Ok(Some(ScopedExpr::JoinAndEval { 
+                    children: vec![expr_source.expr], 
                     eval: LeafEval::new_df_expr(is_type_expr, false)?,
+                    join_kind: JoinKind::Inner,
+                    missing_data: MissingDataBehaviour::Return(ScalarValue::Boolean(Some(false))), 
+                    short_circuit: None,
                 }))
+
+                // // dynamic type check using IsTypeFunc UDF
+                // let scope = expr_source
+                //     .expr
+                //     .eval_scope()
+                //     .cloned()
+                //     .unwrap_or(DataScope::Record);
+                // let source_expr = expr_source.expr.into_df_eval_expr().ok_or_else(|| {
+                //     Error::InvalidPipelineError {
+                //         cause: "invalid input to type check".into(),
+                //         query_location: None,
+                //     }
+                // })?;
+                //
+                // let is_type_expr = Expr::ScalarFunction(ScalarFunction::new_udf(
+                //     Arc::new(ScalarUDF::new_from_shared_impl(Arc::new(IsTypeFunc::new(
+                //         expected_type,
+                //     )))),
+                //     vec![source_expr],
+                // ));
+                //
+                // Ok(Some(ScopedExpr::Eval {
+                //     scope,
+                //     eval: LeafEval::new_df_expr(is_type_expr, false)?,
+                // }))
             }
 
             _ => Ok(None),
