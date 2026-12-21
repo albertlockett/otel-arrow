@@ -2396,6 +2396,52 @@ fn has_per_record_column_ref(expr: &Expr) -> bool {
     }
 }
 
+/// Detect which parent struct column (`resource` or `scope`) the expression references.
+///
+/// Walks the expression looking for `col("resource")` or `col("scope")` and returns
+/// the first match. Returns `None` if neither is found.
+///
+/// This is used by `validate_struct_col_assign_cardinality` to determine the
+/// cardinality of a `Record`-scoped expression that actually references a parent
+/// struct column (e.g., `instrumentation_scope.name` -> `col("scope")`).
+fn detect_parent_struct_column(expr: &Expr) -> Option<RootParentStruct> {
+    // Check the top level first (for simple column references like `col("scope")`)
+    if let Expr::Column(c) = expr {
+        return match c.name() {
+            "resource" => Some(RootParentStruct::Resource),
+            "scope" => Some(RootParentStruct::Scope),
+            _ => None,
+        };
+    }
+
+    // For nested expressions, recursively check children for parent struct column refs.
+    // This handles cases like `get_field(col("scope"), "name")` where the column is
+    // nested inside function calls.
+    match expr {
+        Expr::ScalarFunction(sf) => {
+            for arg in &sf.args {
+                if let Some(parent) = detect_parent_struct_column(arg) {
+                    return Some(parent);
+                }
+            }
+            None
+        }
+        Expr::BinaryExpr(be) => {
+            detect_parent_struct_column(&be.left)
+                .or_else(|| detect_parent_struct_column(&be.right))
+        }
+        Expr::Cast(cast) => detect_parent_struct_column(&cast.expr),
+        Expr::Not(inner) | Expr::Negative(inner) | Expr::IsNull(inner) => {
+            detect_parent_struct_column(inner)
+        }
+        Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) => {
+            detect_parent_struct_column(inner)
+        }
+        // Other nested expression types - check common child fields
+        _ => None,
+    }
+}
+
 /// Returns true if the given field is a valid assignable field on the given struct column.
 ///
 /// `id` fields are excluded as they are internal OTAP identifiers and should not be
@@ -2432,11 +2478,35 @@ fn validate_struct_col_assign_cardinality(
     source_plan: &ScopedExpr,
 ) -> Result<()> {
     match source_plan {
-        ScopedExpr::Eval { scope, .. } => {
+        ScopedExpr::Eval { scope, eval } => {
+            let LeafEval::DatafusionExpr { logical_expr, .. } = eval else {
+                return Ok(());
+            };
+
             let is_valid = match scope {
                 DataScope::StaticScalar => true,
-                // root (log/span/metric level) is always lower than resource or scope
-                DataScope::Record => false,
+                // root (log/span/metric level) is always lower than resource or scope,
+                // UNLESS the expression references a parent struct column (scope/resource).
+                // In that case, use the parent scope for validation.
+                DataScope::Record => {
+                    match has_per_record_column_ref(logical_expr) {
+                        // references a per-record column -> invalid
+                        true => false,
+                        // references a parent struct column -> validate based on which one
+                        false => {
+                            let parent = detect_parent_struct_column(logical_expr);
+                            match parent {
+                                Some(RootParentStruct::Resource) => {
+                                    matches!(dest_struct_name, consts::RESOURCE)
+                                }
+                                Some(RootParentStruct::Scope) => {
+                                    matches!(dest_struct_name, consts::RESOURCE | consts::SCOPE)
+                                }
+                                None => false, // no parent column ref -> invalid
+                            }
+                        }
+                    }
+                }
                 DataScope::Parent(source_parent) => match dest_struct_name {
                     consts::RESOURCE => {
                         matches!(source_parent, RootParentStruct::Resource)
