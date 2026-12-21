@@ -4316,7 +4316,7 @@ mod test {
         let err = pipeline.execute(input).await.unwrap_err();
         assert!(
             err.to_string()
-                .contains("cannot assign data scope Parent(Scope) to struct column resource"),
+                .contains("cannot assign data scope Record to struct column resource"),
             "unexpected error: {}",
             err
         );
