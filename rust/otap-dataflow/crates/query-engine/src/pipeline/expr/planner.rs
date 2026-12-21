@@ -160,6 +160,7 @@ impl<'a> ExprPlanner<'a> {
                                 ),
                             })?;
 
+                        // TODO revisit whether these should always be Parent
                         let is_child = !matches!(self.record_type, RecordType::Signal(_));
                         let data_scope = match column_name {
                             consts::RESOURCE if is_child => {

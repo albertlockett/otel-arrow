@@ -2494,13 +2494,14 @@ fn validate_struct_col_assign_cardinality(
                         true => false,
                         // references a parent struct column -> validate based on which one
                         false => {
-                            let parent = detect_parent_struct_column(logical_expr);
-                            match parent {
+                            let source_parent = detect_parent_struct_column(logical_expr);
+                            match source_parent {
                                 Some(RootParentStruct::Resource) => {
-                                    matches!(dest_struct_name, consts::RESOURCE)
+                                    // Resource is the highest level; can assign to Resource or Scope
+                                    matches!(dest_struct_name, consts::RESOURCE | consts::SCOPE)
                                 }
                                 Some(RootParentStruct::Scope) => {
-                                    matches!(dest_struct_name, consts::RESOURCE | consts::SCOPE)
+                                    matches!(dest_struct_name, consts::SCOPE)
                                 }
                                 None => false, // no parent column ref -> invalid
                             }
