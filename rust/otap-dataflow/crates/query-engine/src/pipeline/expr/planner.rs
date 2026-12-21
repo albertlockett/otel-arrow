@@ -1691,7 +1691,8 @@ fn regex_match_expr(pattern: &Regex, haystack: Expr) -> Expr {
 }
 
 /// Extract mutable references to the DataFusion expr and type from two `PlannedOp`s
-/// for type coercion. Returns `None` for fields that aren't accessible (non-Eval nodes).
+/// for type coercion. Returns `None` for fields that aren't accessible
+/// (non-Eval/JoinAndEval nodes).
 fn extract_coercion_parts<'a>(
     left: &'a mut PlannedOp,
     right: &'a mut PlannedOp,
@@ -1706,10 +1707,18 @@ fn extract_coercion_parts<'a>(
             eval: LeafEval::DatafusionExpr { logical_expr, .. },
             ..
         } => Some(logical_expr as &mut Expr),
+        ScopedExpr::JoinAndEval {
+            eval: LeafEval::DatafusionExpr { logical_expr, .. },
+            ..
+        } => Some(logical_expr as &mut Expr),
         _ => None,
     };
     let right_expr = match &mut right.expr {
         ScopedExpr::Eval {
+            eval: LeafEval::DatafusionExpr { logical_expr, .. },
+            ..
+        } => Some(logical_expr as &mut Expr),
+        ScopedExpr::JoinAndEval {
             eval: LeafEval::DatafusionExpr { logical_expr, .. },
             ..
         } => Some(logical_expr as &mut Expr),
