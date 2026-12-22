@@ -1162,15 +1162,8 @@ impl<'a> ExprPlanner<'a> {
     ) -> Result<ScopedExpr> {
         let mut haystack = self.plan_scalar(contains_expr.get_haystack(), functions)?;
         let mut needle = self.plan_scalar(contains_expr.get_needle(), functions)?;
-        // Try fused attribute contains optimization: when haystack is attributes["key"]
-        // and needle is a string literal.
-        if !self.record_type.is_attribute()
-            && let Some(fused) = self.try_plan_fused_attr_contains(&haystack, &needle)?
-        {
-            return Ok(fused);
-        }
 
-        // for body column, resolve to body.str for text contains
+       // for body column, resolve to body.str for text contains
         let has_body_field = is_body_planned_op(&haystack);
         if has_body_field {
             rewrite_body_expr(&mut haystack, consts::ATTRIBUTE_STR);
@@ -1265,14 +1258,6 @@ impl<'a> ExprPlanner<'a> {
         };
 
         let mut haystack = self.plan_scalar(matches_expr.get_haystack(), functions)?;
-        // Try fused attribute matches optimization: when haystack is attributes["key"]
-        // and pattern is a static regex.
-        if !self.record_type.is_attribute()
-            && let Some(fused) = self.try_plan_fused_attr_matches(&haystack, pattern)?
-        {
-            return Ok(fused);
-        }
-
         // When the haystack cannot be evaluated directly as a DataFusion expression (for example a
         // batch-eval scalar such as a metadata access function), eval the inner expression to get
         // the columnar value then apply regex match to this single column

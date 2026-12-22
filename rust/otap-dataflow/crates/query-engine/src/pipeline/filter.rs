@@ -214,11 +214,11 @@ impl FilterPipelineStage {
         otap_batch: &mut OtapArrowRecords,
     ) -> Result<()> {
         let session_ctx = Default::default();
-        let mut exec_state = Default::default();
+        let exec_state = Default::default();
         let eval_ctx = EvalContext::new_for_metrics_data_points(
             *metric_data_point_type,
             &session_ctx,
-            &mut exec_state,
+            &exec_state,
         );
         // if necessary, align the result of the predicate eval to the row order of the data point
         // record batch
@@ -232,23 +232,6 @@ impl FilterPipelineStage {
                     // nothing to filter
                     return Ok(());
                 };
-                // AttributesAll from non-record (resource/scope) attrs cannot be joined
-                // directly to data points because the AttributesAllSelectionVecJoin needs
-                // resource/scope ID columns which data-point batches lack. Align to root
-                // first, then from root to data points.
-                if matches!(
-                    predicate_eval_value.scope,
-                    DataScope::AttributesAll(AttributesIdentifier::NonRecord(_))
-                ) && let Some(root_rb) = otap_batch.root_record_batch()
-                {
-                    predicate_eval_value = align_value_to_record(
-                        predicate_eval_value,
-                        Rc::new(DataScope::Record),
-                        root_rb,
-                        otap_batch,
-                        &eval_ctx,
-                    )?;
-                }
                 predicate_eval_value = align_value_to_record(
                     predicate_eval_value,
                     Rc::new(DataScope::Record),
