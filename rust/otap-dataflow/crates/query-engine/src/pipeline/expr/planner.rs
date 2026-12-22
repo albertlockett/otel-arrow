@@ -8,15 +8,18 @@ use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::array::Array;
+use arrow::datatypes::{DataType, Fields};
 use datafusion::functions::core::coalesce::CoalesceFunc;
 use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::string::{concat, concat_ws, replace};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, ScalarUDF, col, lit, not};
-use datafusion::logical_expr::{ScalarUDFImpl, cast};
+use datafusion::logical_expr::{ScalarUDFImpl, cast, ColumnarValue, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
+use datafusion::error::DataFusionError;
+use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
 use otel_arrow_contrib_data_engine_expressions::{
     BinaryMathematicalScalarExpression, BooleanValue, CaptureTextScalarExpression,
     CoalesceScalarExpression, CollectionScalarExpression, CombineScalarExpression,
@@ -770,16 +773,63 @@ impl<'a> ExprPlanner<'a> {
                 }),
             })
             .collect::<Result<Vec<_>>>()?;
-        let children = scalar_arg_exprs
+
+        // Plan children with type info for AnyValue extraction decisions
+        let planned_children: Vec<PlannedOp> = scalar_arg_exprs
             .iter()
-            .map(|arg| {
-                self.plan_scalar(arg, functions)
-                    .map(|planed_op| planed_op.expr)
-            })
+            .map(|arg| self.plan_scalar(arg, functions))
             .collect::<Result<Vec<_>>>()?;
 
-        let arg_col_exprs: Vec<Expr> = (0..children.len())
-            .map(|i| col(arg_column_name(i)))
+        // Build argument expressions, wrapping AnyValue children with type-safe extraction
+        // for functions that can't handle the AnyValue struct directly.
+        let arg_col_exprs: Vec<Expr> = planned_children
+            .iter()
+            .enumerate()
+            .map(|(i, po)| {
+                // Only wrap AnyValue children that are simple column references
+                // pointing to value fields (not literals or complex expressions)
+                let needs_extraction = matches!(
+                    &po.expr,
+                    ScopedExpr::Eval {
+                        eval: LeafEval::DatafusionExpr {
+                            logical_expr: Expr::Column(c),
+                            ..
+                        },
+                        ..
+                    } if c.name() == crate::consts::VALUE_FIELD_NAME
+                );
+
+                if !needs_extraction {
+                    return col(arg_column_name(i));
+                }
+
+                // Check if this is an AnyValue type that needs extraction
+                let expected_type = match &po.expr_type {
+                    ExprLogicalType::AnyValue | ExprLogicalType::AnyValueNumeric => {
+                        // Check if the function can handle AnyValue struct natively
+                        if udf_accepts_anyvalue_struct(df_udf.scalar_udf.as_ref()) {
+                            return col(arg_column_name(i));
+                        }
+                        // Get expected type from function signature
+                        get_arg_type_requirement(df_udf.scalar_udf.as_ref(), i)
+                            .unwrap_or(ExprLogicalType::String)
+                    }
+                    _ => return col(arg_column_name(i)),
+                };
+
+                // Wrap with AnyValue-to-concrete extractor UDF
+                let source = col(arg_column_name(i));
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    build_anyvalue_concrete_udf(expected_type),
+                    vec![source],
+                ))
+            })
+            .collect();
+
+        // Extract children from planned ops for JoinAndEval
+        let children: Vec<ScopedExpr> = planned_children
+            .into_iter()
+            .map(|po| po.expr)
             .collect();
 
         let mut logical_expr =
@@ -2712,3 +2762,347 @@ mod test {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// AnyValue-to-concrete UDF wrapper
+// ---------------------------------------------------------------------------
+
+/// Check whether a DataFusion UDF can accept an AnyValue struct directly as input.
+/// Functions like `is_type` handle AnyValue structs natively and do not need
+/// type-safe extraction from the struct.
+fn udf_accepts_anyvalue_struct(df_udf: &ScalarUDF) -> bool {
+    // is_type checks the discriminator field directly
+    df_udf.name() == "is_type"
+}
+
+/// Determine which logical type a function argument needs based on the function
+/// signature. Returns None if the signature is not a simple recognizable type.
+fn get_arg_type_requirement(df_udf: &ScalarUDF, arg_index: usize) -> Option<ExprLogicalType> {
+    use datafusion::logical_expr::TypeSignature;
+
+    let sig = &df_udf.signature().type_signature;
+
+    match sig {
+        TypeSignature::Exact(types) => {
+            if arg_index < types.len() {
+                map_df_type_to_logical(&types[arg_index])
+            } else {
+                None
+            }
+        }
+        TypeSignature::Uniform(_, inner_types) => {
+            inner_types.first().and_then(map_df_type_to_logical)
+        }
+        TypeSignature::Coercible(desired_types) => {
+            if arg_index < desired_types.len() {
+                let dt = &desired_types[arg_index];
+                let repr = format!("{dt:?}");
+                Some(logical_type_from_string_repr(&repr))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Map a DataFusion DataType to ExprLogicalType.
+fn map_df_type_to_logical(dt: &DataType) -> Option<ExprLogicalType> {
+    match dt {
+        DataType::Utf8 => Some(ExprLogicalType::String),
+        DataType::Int64 => Some(ExprLogicalType::Int64),
+        DataType::Float64 => Some(ExprLogicalType::Float64),
+        DataType::Boolean => Some(ExprLogicalType::Boolean),
+        DataType::Binary => Some(ExprLogicalType::Binary),
+        _ => None,
+    }
+}
+
+/// Parse a DataType representation string to determine ExprLogicalType.
+fn logical_type_from_string_repr(s: &str) -> ExprLogicalType {
+    if s.contains("Utf8") || s.contains("String") {
+        ExprLogicalType::String
+    } else if s.contains("Float64") {
+        ExprLogicalType::Float64
+    } else if s.contains("Int64") {
+        ExprLogicalType::Int64
+    } else if s.contains("Boolean") {
+        ExprLogicalType::Boolean
+    } else if s.contains("Binary") {
+        ExprLogicalType::Binary
+    } else {
+        ExprLogicalType::String // default/fallback
+    }
+}
+
+/// Build a ScalarUDF that extracts a concrete value from an AnyValue struct
+/// based on the expected logical type.
+///
+/// This is used for function invocations where the function can't handle
+/// the AnyValue struct directly (e.g., `lower` vs `is_type`). The UDF
+/// checks the discriminator and extracts the matching field, returning
+/// null for type mismatches.
+fn build_anyvalue_concrete_udf(expected_type: ExprLogicalType) -> Arc<ScalarUDF> {
+    Arc::new(ScalarUDF::from(AnyValueConcrete {
+        expected_type,
+    }))
+}
+
+/// UDF that extracts a concrete typed value from an AnyValue struct.
+/// Based on the expected type, it checks the discriminator and extracts
+/// the matching field. Returns null for type mismatches.
+#[derive(Debug, Hash, Eq, PartialEq)]
+struct AnyValueConcrete {
+    expected_type: ExprLogicalType,
+}
+
+impl ScalarUDFImpl for AnyValueConcrete {
+    fn name(&self) -> &str {
+        "anyvalue_concrete"
+    }
+
+    fn signature(&self) -> &Signature {
+        // Accept any argument type - we handle AnyValue struct extraction at runtime
+        use datafusion::logical_expr::TypeSignature;
+        static SIG: std::sync::OnceLock<Signature> = std::sync::OnceLock::new();
+        SIG.get_or_init(|| {
+            Signature::one_of(vec![TypeSignature::Any(1)], Volatility::Immutable)
+        })
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(match &self.expected_type {
+            ExprLogicalType::String => DataType::Utf8,
+            ExprLogicalType::Float64 => DataType::Float64,
+            ExprLogicalType::Int64 | ExprLogicalType::AnyInt | ExprLogicalType::AnyValueNumeric => {
+                DataType::Int64
+            }
+            ExprLogicalType::Boolean => DataType::Boolean,
+            ExprLogicalType::Binary => DataType::Binary,
+            _ => DataType::Utf8,
+        })
+    }
+
+    fn return_field_from_args(&self, args: datafusion::logical_expr::ReturnFieldArgs) -> datafusion::common::Result<arrow::datatypes::FieldRef> {
+        // Always return the expected concrete type - this is the type
+        // the downstream function expects
+        Ok(Arc::new(
+            arrow::datatypes::Field::new("anyvalue_concrete", self.return_type(&[])?, true)
+        ))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> datafusion::common::Result<ColumnarValue> {
+        use arrow::array::{Array, StructArray};
+
+        let args = &args.args;
+        if args.is_empty() {
+            return Ok(match &self.expected_type {
+                ExprLogicalType::String => ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+                ExprLogicalType::Float64 => ColumnarValue::Scalar(ScalarValue::Float64(None)),
+                ExprLogicalType::Int64 | ExprLogicalType::AnyInt | ExprLogicalType::AnyValueNumeric => {
+                    ColumnarValue::Scalar(ScalarValue::Int64(None))
+                }
+                ExprLogicalType::Boolean => ColumnarValue::Scalar(ScalarValue::Boolean(None)),
+                ExprLogicalType::Binary => ColumnarValue::Scalar(ScalarValue::Binary(None)),
+                _ => ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+            });
+        }
+
+        match &args[0] {
+            ColumnarValue::Scalar(sv) => {
+                // Single struct scalar - return null
+                Ok(match &self.expected_type {
+                    ExprLogicalType::String => ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+                    ExprLogicalType::Float64 => ColumnarValue::Scalar(ScalarValue::Float64(None)),
+                    ExprLogicalType::Int64 | ExprLogicalType::AnyInt | ExprLogicalType::AnyValueNumeric => {
+                        ColumnarValue::Scalar(ScalarValue::Int64(None))
+                    }
+                    ExprLogicalType::Boolean => ColumnarValue::Scalar(ScalarValue::Boolean(None)),
+                    ExprLogicalType::Binary => ColumnarValue::Scalar(ScalarValue::Binary(None)),
+                    _ => ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+                })
+            }
+            ColumnarValue::Array(arr) => {
+                let struct_arr = match arr.as_any().downcast_ref::<StructArray>() {
+                    Some(s) => s,
+                    None => {
+                        return self.extract_from_non_struct(arr);
+                    }
+                };
+
+                let type_col = struct_arr
+                    .column_by_name(consts::ATTRIBUTE_TYPE)
+                    .ok_or_else(|| DataFusionError::Internal("missing type field in AnyValue".into()))?;
+
+                let type_array = type_col
+                    .as_any()
+                    .downcast_ref::<arrow::array::PrimitiveArray<arrow::datatypes::UInt8Type>>()
+                    .ok_or_else(|| DataFusionError::Internal("type field is not UInt8".into()))?;
+
+                let len = struct_arr.len();
+
+                match &self.expected_type {
+                    ExprLogicalType::String => {
+                        let str_col = struct_arr
+                            .column_by_name(consts::ATTRIBUTE_STR)
+                            .ok_or_else(|| DataFusionError::Internal("missing str field".into()))?;
+                        let str_arr = str_col
+                            .as_any()
+                            .downcast_ref::<arrow::array::StringArray>()
+                            .ok_or_else(|| DataFusionError::Internal("str field is not String".into()))?;
+                        let values: Vec<Option<&str>> = (0..len)
+                            .map(|i| {
+                                if type_array.value(i) == AttributeValueType::Str as u8 && !str_arr.is_null(i) {
+                                    Some(str_arr.value(i))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::StringArray::from(values))))
+                    }
+                    ExprLogicalType::Float64 => {
+                        let dbl_col = struct_arr
+                            .column_by_name(consts::ATTRIBUTE_DOUBLE)
+                            .ok_or_else(|| DataFusionError::Internal("missing double field".into()))?;
+                        let dbl_arr = dbl_col
+                            .as_any()
+                            .downcast_ref::<arrow::array::Float64Array>()
+                            .ok_or_else(|| DataFusionError::Internal("double field is not Float64".into()))?;
+                        let values: Vec<Option<f64>> = (0..len)
+                            .map(|i| {
+                                if type_array.value(i) == AttributeValueType::Double as u8 && !dbl_arr.is_null(i) {
+                                    Some(dbl_arr.value(i))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::Float64Array::from(values))))
+                    }
+                    ExprLogicalType::Int64 | ExprLogicalType::AnyInt | ExprLogicalType::AnyValueNumeric => {
+                        let int_col = struct_arr
+                            .column_by_name(consts::ATTRIBUTE_INT)
+                            .ok_or_else(|| DataFusionError::Internal("missing int field".into()))?;
+                        let int_arr = int_col
+                            .as_any()
+                            .downcast_ref::<arrow::array::Int64Array>()
+                            .ok_or_else(|| DataFusionError::Internal("int field is not Int64".into()))?;
+                        let values: Vec<Option<i64>> = (0..len)
+                            .map(|i| {
+                                if type_array.value(i) == AttributeValueType::Int as u8 && !int_arr.is_null(i) {
+                                    Some(int_arr.value(i))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::Int64Array::from(values))))
+                    }
+                    ExprLogicalType::Boolean => {
+                        let bool_col = struct_arr
+                            .column_by_name(consts::ATTRIBUTE_BOOL)
+                            .ok_or_else(|| DataFusionError::Internal("missing bool field".into()))?;
+                        let bool_arr = bool_col
+                            .as_any()
+                            .downcast_ref::<arrow::array::BooleanArray>()
+                            .ok_or_else(|| DataFusionError::Internal("bool field is not Boolean".into()))?;
+                        let values: Vec<Option<bool>> = (0..len)
+                            .map(|i| {
+                                if type_array.value(i) == AttributeValueType::Bool as u8 && !bool_arr.is_null(i) {
+                                    Some(bool_arr.value(i))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::BooleanArray::from(values))))
+                    }
+                    ExprLogicalType::Binary => {
+                        let bytes_col = struct_arr
+                            .column_by_name(consts::ATTRIBUTE_BYTES)
+                            .ok_or_else(|| DataFusionError::Internal("missing bytes field".into()))?;
+                        let bytes_arr = bytes_col
+                            .as_any()
+                            .downcast_ref::<arrow::array::BinaryArray>()
+                            .ok_or_else(|| DataFusionError::Internal("bytes field is not Binary".into()))?;
+                        let values: Vec<Option<&[u8]>> = (0..len)
+                            .map(|i| {
+                                if type_array.value(i) == AttributeValueType::Bytes as u8 && !bytes_arr.is_null(i) {
+                                    Some(bytes_arr.value(i))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::BinaryArray::from(values))))
+                    }
+                    _ => Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None))),
+                }
+            }
+            _ => Ok(match &self.expected_type {
+                ExprLogicalType::String => ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+                ExprLogicalType::Float64 => ColumnarValue::Scalar(ScalarValue::Float64(None)),
+                ExprLogicalType::Int64 | ExprLogicalType::AnyInt | ExprLogicalType::AnyValueNumeric => {
+                    ColumnarValue::Scalar(ScalarValue::Int64(None))
+                }
+                ExprLogicalType::Boolean => ColumnarValue::Scalar(ScalarValue::Boolean(None)),
+                ExprLogicalType::Binary => ColumnarValue::Scalar(ScalarValue::Binary(None)),
+                _ => ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+            }),
+        }
+    }
+}
+
+/// Extract concrete values from a non-struct array based on the expected type.
+/// Always returns the expected type - non-matching input types become null.
+impl AnyValueConcrete {
+    fn extract_from_non_struct(&self, arr: &Arc<dyn Array>) -> datafusion::common::Result<ColumnarValue> {
+        let len = arr.len();
+        // Always produce the expected type - this ensures DataFusion's type
+        // enforcement passes at runtime
+        match (&self.expected_type, arr.data_type()) {
+            // If input already matches expected, pass through
+            (ExprLogicalType::String, DataType::Utf8)
+            | (ExprLogicalType::Float64, DataType::Float64)
+            | (ExprLogicalType::Int64 | ExprLogicalType::AnyInt | ExprLogicalType::AnyValueNumeric, DataType::Int64)
+            | (ExprLogicalType::Boolean, DataType::Boolean)
+            | (ExprLogicalType::Binary, DataType::Binary) => {
+                Ok(ColumnarValue::Array(arr.clone()))
+            }
+            // Otherwise, return null array of expected type
+            _ => {
+                match &self.expected_type {
+                    ExprLogicalType::String => {
+                        let values: Vec<Option<&str>> = (0..len).map(|_| None).collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::StringArray::from(values))))
+                    }
+                    ExprLogicalType::Float64 => {
+                        let values: Vec<Option<f64>> = (0..len).map(|_| None).collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::Float64Array::from(values))))
+                    }
+                    ExprLogicalType::Int64 | ExprLogicalType::AnyInt | ExprLogicalType::AnyValueNumeric => {
+                        let values: Vec<Option<i64>> = (0..len).map(|_| None).collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::Int64Array::from(values))))
+                    }
+                    ExprLogicalType::Boolean => {
+                        let values: Vec<Option<bool>> = (0..len).map(|_| None).collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::BooleanArray::from(values))))
+                    }
+                    ExprLogicalType::Binary => {
+                        let values: Vec<Option<&[u8]>> = (0..len).map(|_| None).collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::BinaryArray::from(values))))
+                    }
+                    _ => {
+                        let values: Vec<Option<&str>> = (0..len).map(|_| None).collect();
+                        Ok(ColumnarValue::Array(Arc::new(arrow::array::StringArray::from(values))))
+                    }
+                }
+            }
+        }
+    }
+}
+
