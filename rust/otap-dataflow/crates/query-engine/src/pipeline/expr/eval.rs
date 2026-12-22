@@ -44,6 +44,7 @@ use crate::pipeline::expr::{
     DataScope, JoinKind, LeafEval, MissingDataBehaviour, SCALAR_RECORD_BATCH_INPUT, ScopedExpr,
     ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
+use crate::pipeline::functions::coalesce_case::rewrite_case_expr;
 use crate::pipeline::planner::AttributesIdentifier;
 use crate::pipeline::project::{Projection, ProjectionOptions};
 use crate::pipeline::state::ExecutionState;
@@ -616,6 +617,9 @@ fn evaluate_df_expr(
             session_state.execution_props(),
             &Default::default(),
         )?;
+        // Rewrite CaseExpr nodes with our wrapper.  Currently just delegates;
+        // the final implementation will perform AnyValue coercion at runtime.
+        let expr = rewrite_case_expr(expr)?;
         *physical_expr = Some(expr);
     }
 

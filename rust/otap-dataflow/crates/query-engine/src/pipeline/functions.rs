@@ -14,6 +14,7 @@ use datafusion::logical_expr_common::signature::Arity;
 
 pub(crate) mod anyval_to_concrete;
 pub(crate) mod anyval_nullability;
+pub(crate) mod coalesce_case;
 pub(crate) mod compare;
 mod contains;
 pub(crate) mod de_dictionary;
