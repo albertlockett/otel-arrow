@@ -72,6 +72,10 @@ impl PipelineStage for FilterPipelineStage {
         let result = self
             .predicate
             .execute_as_value(&otap_batch, &eval_context)?;
+        
+        println!("predicate = {:#?}", self.predicate);
+
+        println!("result = {:#?}", result);
 
         // Convert the result to a root-aligned BooleanArray selection vector.
         let selection_vec = match result {

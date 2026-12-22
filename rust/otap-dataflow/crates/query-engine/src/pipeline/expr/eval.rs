@@ -396,6 +396,7 @@ pub(super) fn join_and_eval_value(
         .map(|sv| scoped_value_to_join_input(sv, otap_batch, eval_ctx))
         .collect::<Result<Vec<_>>>()?;
 
+
     // perform the join
     // TODO: actually finally fix this TODO as part of this work
     // TODO in the future we should consolidate join strategy so multi-join is the only option.
@@ -449,6 +450,7 @@ pub(super) fn join_and_eval_value(
             &any_value_indices,
         )?
     };
+
 
     // if we evaluated the expression on a unit length record batch comprised of scalar result
     // values, convert the back into a scalar value
