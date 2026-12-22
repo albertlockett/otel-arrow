@@ -69,11 +69,10 @@ impl PipelineStage for FilterPipelineStage {
 
         // Evaluate the ScopedExpr tree to produce a boolean result, then align to root.
         let eval_context = EvalContext::new(session_context, exec_state);
+        println!("predicate = {:#?}", self.predicate);
         let result = self
             .predicate
             .execute_as_value(&otap_batch, &eval_context)?;
-        
-        println!("predicate = {:#?}", self.predicate);
 
         println!("result = {:#?}", result);
 

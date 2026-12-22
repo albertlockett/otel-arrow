@@ -396,7 +396,6 @@ pub(super) fn join_and_eval_value(
         .map(|sv| scoped_value_to_join_input(sv, otap_batch, eval_ctx))
         .collect::<Result<Vec<_>>>()?;
 
-
     // perform the join
     // TODO: actually finally fix this TODO as part of this work
     // TODO in the future we should consolidate join strategy so multi-join is the only option.
@@ -437,20 +436,21 @@ pub(super) fn join_and_eval_value(
     };
 
     // handle AnyValue columns
-    let any_value_indices = find_any_value_columns(projected_rb.schema_ref());
-    let mut result_vals = if any_value_indices.is_empty() || *eval_anyval_as_struct {
-        evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?
-    } else {
-        evaluate_with_anyval_partitions(
-            logical_expr,
-            physical_expr,
-            projection_opts,
-            eval_ctx,
-            &projected_rb,
-            &any_value_indices,
-        )?
-    };
+    // let any_value_indices = find_any_value_columns(projected_rb.schema_ref());
+    // let mut result_vals = if any_value_indices.is_empty() || *eval_anyval_as_struct {
+    // evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?
+    // } else {
+    //     evaluate_with_anyval_partitions(
+    //         logical_expr,
+    //         physical_expr,
+    //         projection_opts,
+    //         eval_ctx,
+    //         &projected_rb,
+    //         &any_value_indices,
+    //     )?
+    // };
 
+    let mut result_vals = evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?;
 
     // if we evaluated the expression on a unit length record batch comprised of scalar result
     // values, convert the back into a scalar value

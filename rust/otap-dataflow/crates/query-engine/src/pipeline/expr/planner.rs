@@ -28,6 +28,7 @@ use otel_arrow_contrib_data_engine_expressions::{
 };
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::pdata_context::NodeBindings;
+use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
 use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
 use otel_arrow_dfe_pdata::schema::{UTC_TIME_ZONE, consts};
 use regex::Regex;
@@ -46,7 +47,9 @@ use crate::pipeline::expr::{
     DataScope, JoinKind, LeafEval, MissingDataBehaviour, RootParentStruct, ScopedExpr,
     ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
+use crate::pipeline::functions::anyval_to_concrete::{AnyValToConcreteFunc, any_val_to_concrete};
 use crate::pipeline::functions::compare::CompareFunc;
+use crate::pipeline::functions::de_dictionary::de_dict;
 use crate::pipeline::functions::expr_fn::contains;
 use crate::pipeline::functions::is_type::{self, IsTypeFunc};
 use crate::pipeline::functions::regex_match::RegexMatchFunc;
@@ -315,7 +318,7 @@ impl<'a> ExprPlanner<'a> {
                     .collect::<Result<Vec<_>>>()?;
 
                 let arg_col_exprs: Vec<Expr> = (0..children.len())
-                    .map(|i| col(arg_column_name(i)))
+                    .map(|i| any_val_to_concrete(col(arg_column_name(i)), AttributeValueType::Str))
                     .collect();
                 let expr = ScopedExpr::JoinAndEval {
                     children,
@@ -699,12 +702,12 @@ impl<'a> ExprPlanner<'a> {
             });
         };
 
-        match FunctionDefinition::from_func_name(func_name) {
+        match FunctionDefinition::from_func_name(func_name.as_ref()) {
             Some(FunctionDefinition::BatchEval(batch_eval_func_def)) => {
                 self.plan_batch_eval_function_invocation(invoke_expr, batch_eval_func_def)
             }
             Some(FunctionDefinition::DataFusion(df_udf)) => {
-                self.plan_df_function_invocation(invoke_expr, functions, func_name, df_udf)
+                self.plan_df_function_invocation(invoke_expr, functions, func_name.as_ref(), df_udf)
             }
             None => Err(Error::InvalidPipelineError {
                 cause: format!("Unknown function '{func_name}"),
@@ -778,8 +781,26 @@ impl<'a> ExprPlanner<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let arg_col_exprs: Vec<Expr> = (0..children.len())
-            .map(|i| col(arg_column_name(i)))
+        let arg_col_exprs: Vec<Expr> = children
+            .iter()
+            .enumerate()
+            .map(|(i, child)| {
+                // TODO: This shouldn't be hard-coded to string and it shouldn't be hard-coded
+                // to do this for every argument
+                let mut expr =
+                    any_val_to_concrete(col(arg_column_name(i)), AttributeValueType::Str);
+                if df_udf.requires_dict_downcast {
+                    expr = de_dict(expr)
+                }
+                expr
+                // Expr::ScalarFunction(ScalarFunction::new_udf(
+                //     Arc::new(ScalarUDF::new_from_shared_impl(Arc::new(
+                //         AnyValToConcreteFunc::new(AttributeValueType::Str)
+                //     ))),
+                //     vec![col(arg_column_name(i))]
+                // ))
+                // col(arg_column_name(i))
+            })
             .collect();
 
         let mut logical_expr =
@@ -840,7 +861,12 @@ impl<'a> ExprPlanner<'a> {
                     .collect::<Result<Vec<_>>>()?;
 
                 let arg_col_exprs: Vec<Expr> = (0..children.len())
-                    .map(|i| col(arg_column_name(i)))
+                    .map(|i| {
+                        cast(
+                            any_val_to_concrete(col(arg_column_name(i)), AttributeValueType::Str),
+                            DataType::Utf8,
+                        )
+                    })
                     .collect();
                 let expr = ScopedExpr::JoinAndEval {
                     children,
@@ -884,7 +910,12 @@ impl<'a> ExprPlanner<'a> {
                     .collect::<Result<Vec<_>>>()?;
 
                 let arg_col_exprs: Vec<Expr> = (0..children.len())
-                    .map(|i| col(arg_column_name(i)))
+                    .map(|i| {
+                        cast(
+                            any_val_to_concrete(col(arg_column_name(i)), AttributeValueType::Str),
+                            DataType::Utf8,
+                        )
+                    })
                     .collect();
                 let expr = ScopedExpr::JoinAndEval {
                     children,
@@ -929,7 +960,12 @@ impl<'a> ExprPlanner<'a> {
         .collect::<Result<Vec<_>>>()?;
 
         let arg_col_exprs: Vec<Expr> = (0..children.len())
-            .map(|i| col(arg_column_name(i)))
+            .map(|i| {
+                cast(
+                    any_val_to_concrete(col(arg_column_name(i)), AttributeValueType::Str),
+                    DataType::Utf8,
+                )
+            })
             .collect();
         let expr = ScopedExpr::JoinAndEval {
             children,
@@ -983,7 +1019,9 @@ impl<'a> ExprPlanner<'a> {
                 Expr::ScalarFunction(ScalarFunction::new_udf(
                     regexp_substr(),
                     vec![
-                        col(arg_column_name(0)), // source
+                        // source:
+                        any_val_to_concrete(col(arg_column_name(0)), AttributeValueType::Str),
+                        // other args:
                         col(arg_column_name(1)), // pattern
                         lit(1),                  // start
                         lit(1),                  // occurrence
@@ -1163,7 +1201,7 @@ impl<'a> ExprPlanner<'a> {
         let mut haystack = self.plan_scalar(contains_expr.get_haystack(), functions)?;
         let mut needle = self.plan_scalar(contains_expr.get_needle(), functions)?;
 
-       // for body column, resolve to body.str for text contains
+        // for body column, resolve to body.str for text contains
         let has_body_field = is_body_planned_op(&haystack);
         if has_body_field {
             rewrite_body_expr(&mut haystack, consts::ATTRIBUTE_STR);
@@ -1188,7 +1226,10 @@ impl<'a> ExprPlanner<'a> {
             missing_data: MissingDataBehaviour::PropagateMissing,
             short_circuit: None,
             eval: LeafEval::new_df_expr(
-                contains(col(arg_column_name(0)), col(arg_column_name(1))),
+                contains(
+                    any_val_to_concrete(col(arg_column_name(0)), AttributeValueType::Str),
+                    any_val_to_concrete(col(arg_column_name(1)), AttributeValueType::Str),
+                ),
                 true,
             )?,
         })
@@ -1511,11 +1552,11 @@ impl<'a> ExprPlanner<'a> {
                     vec![col(arg_column_name(0))],
                 ));
 
-                Ok(Some(ScopedExpr::JoinAndEval { 
-                    children: vec![expr_source.expr], 
+                Ok(Some(ScopedExpr::JoinAndEval {
+                    children: vec![expr_source.expr],
                     eval: LeafEval::new_df_expr(is_type_expr, false)?,
                     join_kind: JoinKind::Inner,
-                    missing_data: MissingDataBehaviour::Return(ScalarValue::Boolean(Some(false))), 
+                    missing_data: MissingDataBehaviour::Return(ScalarValue::Boolean(Some(false))),
                     short_circuit: None,
                 }))
 

@@ -29,7 +29,7 @@ pub mod decoder;
 pub mod parent_id;
 
 /// OTAP conventional numbering for fields.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, TryFromPrimitive)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash, TryFromPrimitive)]
 #[repr(u8)]
 #[allow(missing_docs)]
 pub enum AttributeValueType {

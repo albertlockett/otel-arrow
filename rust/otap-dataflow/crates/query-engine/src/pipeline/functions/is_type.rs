@@ -263,7 +263,7 @@ fn uniform_bool(arg: &ColumnarValue, value: bool) -> ColumnarValue {
             },
             // TODO: this implementation is punting on the question of whether "null"s are the the
             // type or not. We need a uniform strategy on this.
-            arr.nulls().cloned()
+            arr.nulls().cloned(),
         ))),
     }
 }
