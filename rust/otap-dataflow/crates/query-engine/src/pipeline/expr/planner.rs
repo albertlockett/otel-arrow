@@ -14,7 +14,7 @@ use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::string::{concat, concat_ws, replace};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::{BinaryExpr, Expr, Operator, ScalarUDF, col, lit, not};
+use datafusion::logical_expr::{BinaryExpr, Case, Expr, Operator, ScalarUDF, col, lit, not};
 use datafusion::logical_expr::{ScalarUDFImpl, cast};
 use datafusion::scalar::ScalarValue;
 use otel_arrow_contrib_data_engine_expressions::{
@@ -48,6 +48,7 @@ use crate::pipeline::expr::{
     ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
 use crate::pipeline::functions::anyval_to_concrete::{AnyValToConcreteFunc, any_val_to_concrete};
+use crate::pipeline::functions::anyval_nullability::anyval_nullability;
 use crate::pipeline::functions::compare::CompareFunc;
 use crate::pipeline::functions::de_dictionary::de_dict;
 use crate::pipeline::functions::expr_fn::contains;
@@ -490,7 +491,6 @@ impl<'a> ExprPlanner<'a> {
                             physical_expr: _,
                             projection,
                             projection_opts,
-                            eval_anyval_as_struct,
                             attr_key_case_sensitive,
                             missing_data_passes,
                         } => ScopedExpr::Eval {
@@ -500,7 +500,6 @@ impl<'a> ExprPlanner<'a> {
                                 physical_expr: None,
                                 projection,
                                 projection_opts,
-                                eval_anyval_as_struct,
                                 attr_key_case_sensitive,
                                 missing_data_passes: !missing_data_passes,
                             },
@@ -524,7 +523,6 @@ impl<'a> ExprPlanner<'a> {
                             physical_expr: _,
                             projection,
                             projection_opts,
-                            eval_anyval_as_struct,
                             attr_key_case_sensitive,
                             missing_data_passes,
                         } => ScopedExpr::JoinAndEval {
@@ -538,7 +536,6 @@ impl<'a> ExprPlanner<'a> {
                                 physical_expr: None,
                                 projection,
                                 projection_opts,
-                                eval_anyval_as_struct,
                                 attr_key_case_sensitive,
                                 missing_data_passes: !missing_data_passes,
                             },
@@ -633,7 +630,7 @@ impl<'a> ExprPlanner<'a> {
         functions: &[PipelineFunction],
     ) -> Result<PlannedOp> {
         let arg_col_exprs: Vec<Expr> = (0..coalesce_expr.get_expressions().len())
-            .map(|i| col(arg_column_name(i)))
+            .map(|i| anyval_nullability(col(arg_column_name(i))))
             .collect();
         // DataFusion's `coalesce` UDF does not support direct physical evaluation; the optimizer
         // rewrites it via `CoalesceFunc::simplify`. Reuse that implementation here.
@@ -651,6 +648,10 @@ impl<'a> ExprPlanner<'a> {
                 });
             }
         };
+
+        // // Wrap every `arg_N` column reference in `anyval_nullability` so that empty-value
+        // // AnyValue structs are treated as null by the IS NOT NULL checks in the CASE expression.
+        // let case_expr = transform_coalesce_case(case_expr);
 
         let children = coalesce_expr
             .get_expressions()
@@ -1332,7 +1333,7 @@ impl<'a> ExprPlanner<'a> {
             .eval_scope()
             .cloned()
             .unwrap_or(DataScope::Record);
-        let haystack_expr =
+        let mut haystack_expr =
             haystack
                 .expr
                 .into_df_eval_expr()
@@ -1341,15 +1342,17 @@ impl<'a> ExprPlanner<'a> {
                     query_location: None,
                 })?;
 
+        haystack_expr = any_val_to_concrete(haystack_expr, AttributeValueType::Str);
+
         let eval = if has_body_field {
             LeafEval::new_df_expr_anyval_as_struct(
                 regex_match_expr(pattern, haystack_expr),
-                haystack.requires_dict_downcast,
+                false,
             )?
         } else {
             LeafEval::new_df_expr_with_key_case(
                 regex_match_expr(pattern, haystack_expr),
-                haystack.requires_dict_downcast,
+                false,
                 self.attr_key_case_sensitive,
             )?
         };
@@ -1637,12 +1640,10 @@ impl<'a> ExprPlanner<'a> {
             match eval {
                 LeafEval::DatafusionExpr {
                     logical_expr,
-                    eval_anyval_as_struct,
                     projection_opts,
                     ..
                 } => {
                     cast_expr(logical_expr, arrow_type);
-                    *eval_anyval_as_struct = false;
 
                     // arrow-rs's "cast" implementation has a particular quirk where it will apply
                     // the cast to all the dictionary values before possibly expanding them into a
@@ -1679,6 +1680,279 @@ impl<'a> ExprPlanner<'a> {
         Ok(source)
     }
 }
+//
+// /// Walk a CASE expression produced by `CoalesceFunc::simplify` and wrap every
+// /// `Column { name: "arg_N" }` reference (where N is a non-negative integer)
+// /// in the `anyval_nullability` UDF call.
+// ///
+// /// This ensures that empty-value AnyValue structs (type=0 / Empty) are treated
+// /// as null by the `IS NOT NULL` condition checks in the CASE expression.
+// fn transform_coalesce_case(expr: Expr) -> Expr {
+//     match expr {
+//         // Top-level CASE: walk each when/then pair and the else branch.
+//         Expr::Case(Case {
+//             expr: base,
+//             when_then_expr,
+//             else_expr,
+//         }) => {
+//             let transformed_when_then: Vec<(Expr, Expr)> = when_then_expr
+//                 .into_iter()
+//                 .map(|(when, then)| (transform_coalesce_case(when), transform_coalesce_case(then)))
+//                 .collect();
+//             let transformed_else = else_expr.map(|e| Box::new(transform_coalesce_case(*e)));
+//             Expr::Case(Case {
+//                 expr: base.map(|e| Box::new(transform_coalesce_case(*e))),
+//                 when_then_expr: transformed_when_then,
+//                 else_expr: transformed_else,
+//             })
+//         }
+//
+//         // Column reference matching "arg_N" pattern -> wrap in anyval_nullability
+//         Expr::Column(Column { ref name, .. }) if is_arg_column(name) => {
+//             anyval_nullability(col(name))
+//         }
+//
+//         // Recurse into other expressions
+//         other => walk_expr(other, &transform_coalesce_case),
+//     }
+// }
+
+/// Check if a column name matches the `arg_N` pattern (N is a non-negative integer).
+fn is_arg_column(name: &str) -> bool {
+    let prefix = "arg_";
+    name.strip_prefix(prefix).map_or(false, |rest| rest.parse::<usize>().is_ok())
+}
+
+// /// Recursively walk an expression tree, applying `f` to all sub-expressions.
+// fn walk_expr(expr: Expr, f: &dyn Fn(Expr) -> Expr) -> Expr {
+//     match expr {
+//         Expr::Alias(alias) => Expr::Alias(std::sync::Arc::new(
+//             alias
+//                 .as_any()
+//                 .downcast_ref::<datafusion_common::alias::Alias>()
+//                 .unwrap_or(&*alias)
+//                 .clone(),
+//         )),
+//         // We don't handle Alias specially here since coalesce output shouldn't
+//         // have aliases; just recurse into the inner expression.
+//         Expr::Alias(alias) => {
+//             let inner = transform_coalesce_case(*alias.inner);
+//             Expr::Alias(std::sync::Arc::new(datafusion_common::alias::Alias::new(
+//                 inner,
+//                 alias.table_name,
+//                 alias.name,
+//             )))
+//         }
+//         Expr::IsNotNull(inner) => {
+//             Expr::IsNotNull(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::IsNull(inner) => {
+//             Expr::IsNull(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::Not(inner) => {
+//             Expr::Not(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::Negative(inner) => {
+//             Expr::Negative(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+//             Expr::BinaryExpr(std::sync::Arc::new(BinaryExpr::new(
+//                 Box::new(f(transform_coalesce_case(*left))),
+//                 op,
+//                 Box::new(f(transform_coalesce_case(*right))),
+//             )))
+//         }
+//         Expr::Like(like) => Expr::Like(std::sync::Arc::new(
+//             like.with_expr(Box::new(f(transform_coalesce_case(*like.expr)))),
+//         )),
+//         Expr::SimilarTo(sim) => Expr::SimilarTo(std::sync::Arc::new(
+//             sim.with_expr(Box::new(f(transform_coalesce_case(*sim.expr)))),
+//         )),
+//         Expr::InList {
+//             expr,
+//             list,
+//             negated,
+//         } => Expr::InList {
+//             expr: Box::new(f(transform_coalesce_case(*expr))),
+//             list: list
+//                 .into_iter()
+//                 .map(|e| f(transform_coalesce_case(e)))
+//                 .collect(),
+//             negated,
+//         },
+//         Expr::Between {
+//             expr,
+//             negated,
+//             low,
+//             high,
+//         } => Expr::Between {
+//             expr: Box::new(f(transform_coalesce_case(*expr))),
+//             negated,
+//             low: Box::new(f(transform_coalesce_case(*low))),
+//             high: Box::new(f(transform_coalesce_case(*high))),
+//         },
+//         Expr::ScalarFunction(func) => {
+//             let args: Vec<Expr> = func
+//                 .args
+//                 .into_iter()
+//                 .map(|e| f(transform_coalesce_case(e)))
+//                 .collect();
+//             Expr::ScalarFunction(ScalarFunction::new_udf(
+//                 func.func,
+//                 args,
+//             ))
+//         }
+//         Expr::ScalarUDF(scalar_udf) => {
+//             let args: Vec<Expr> = scalar_udf
+//                 .args
+//                 .into_iter()
+//                 .map(|e| f(transform_coalesce_case(e)))
+//                 .collect();
+//             Expr::ScalarUDF(datafusion::logical_expr::ScalarUDFExpr {
+//                 fun: scalar_udf.fun,
+//                 args,
+//                 return_type: scalar_udf.return_type,
+//                 id: scalar_udf.id,
+//             })
+//         }
+//         Expr::AggregateFunction(agg) => {
+//             let args: Vec<Expr> = agg
+//                 .args
+//                 .into_iter()
+//                 .map(|e| f(transform_coalesce_case(e)))
+//                 .collect();
+//             Expr::AggregateFunction(datafusion::logical_expr::AggregateFunction::new(
+//                 agg.fun,
+//                 args,
+//                 agg.distinct,
+//                 agg.filter,
+//                 agg.order_by,
+//                 agg.null_treatment,
+//             ))
+//         }
+//         Expr::WindowFunction(window) => {
+//             let args: Vec<Expr> = window
+//                 .args
+//                 .args
+//                 .into_iter()
+//                 .map(|e| f(transform_coalesce_case(e)))
+//                 .collect();
+//             Expr::WindowFunction(datafusion::logical_expr::WindowFunction {
+//                 fun: window.fun,
+//                 args: datafusion::logical_expr::WindowFunctionArguments {
+//                     args,
+//                     partition_by: window.args.partition_by,
+//                     order_by: window.args.order_by,
+//                     window_frame: window.args.window_frame,
+//                 },
+//                 partition_by: window.partition_by,
+//                 order_by: window.order_by,
+//                 null_treatment: window.null_treatment,
+//                 return_type: window.return_type,
+//                 id: window.id,
+//             })
+//         }
+//         Expr::GroupingSet(gs) => Expr::GroupingSet(match *gs {
+//             datafusion::logical_expr::expr::GroupingSet::GroupingSets(lists) => {
+//                 datafusion::logical_expr::expr::GroupingSet::GroupingSets(
+//                     lists
+//                         .into_iter()
+//                         .map(|l| l.into_iter().map(|e| f(transform_coalesce_case(e))).collect())
+//                         .collect(),
+//                 )
+//             }
+//             datafusion::logical_expr::expr::GroupingSet::Rollup(list) => {
+//                 datafusion::logical_expr::expr::GroupingSet::Rollup(
+//                     list.into_iter().map(|e| f(transform_coalesce_case(e))).collect(),
+//                 )
+//             }
+//             datafusion::logical_expr::expr::GroupingSet::Cube(list) => {
+//                 datafusion::logical_expr::expr::GroupingSet::Cube(
+//                     list.into_iter().map(|e| f(transform_coalesce_case(e))).collect(),
+//                 )
+//             }
+//         }),
+//         Expr::Literal(_) => expr,
+//         Expr::Column(_) => expr,
+//         Expr::OuterReferenceColumn(_, _) => expr,
+//         Expr::Placeholder(_) => expr,
+//         Expr::Exists { subquery, negated } => Expr::Exists {
+//             subquery: std::sync::Arc::new(
+//                 transform_coalesce_case(*subquery).into_plan(
+//                     &datafusion_common::dfschema::DFSchema::try_from(
+//                         datafusion_common::schema::DFSchemaMetadata::new(),
+//                     ).unwrap(),
+//                     &Default::default(),
+//                 ).unwrap()
+//             ),
+//             negated,
+//         },
+//         Expr::InSubquery {
+//             expr,
+//             subquery,
+//             negated,
+//         } => Expr::InSubquery {
+//             expr: Box::new(f(transform_coalesce_case(*expr))),
+//             subquery,
+//             negated,
+//         },
+//         Expr::ScalarSubquery(subquery) => Expr::ScalarSubquery(subquery),
+//         Expr::Unnest(inner) => Expr::Unnest(Box::new(f(transform_coalesce_case(*inner)))),
+//         Expr::GetIndexedField(get) => Expr::GetIndexedField(std::sync::Arc::new(
+//             get.with_expr(Box::new(f(transform_coalesce_case(*get.expr)))),
+//         )),
+//         Expr::IsTrue(inner) => {
+//             Expr::IsTrue(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::IsNotTrue(inner) => {
+//             Expr::IsNotTrue(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::IsFalse(inner) => {
+//             Expr::IsFalse(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::IsNotFalse(inner) => {
+//             Expr::IsNotFalse(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::IsUnknown(inner) => {
+//             Expr::IsUnknown(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::IsNotUnknown(inner) => {
+//             Expr::IsNotUnknown(Box::new(f(transform_coalesce_case(*inner))))
+//         }
+//         Expr::Wildcard { qualifier, .. } => Expr::Wildcard {
+//             qualifier,
+//             options: datafusion::logical_expr::WildcardOptions::default(),
+//         },
+//         Expr::QualifiedWildcard { qualifier, .. } => Expr::QualifiedWildcard {
+//             qualifier,
+//             options: datafusion::logical_expr::WildcardOptions::default(),
+//         },
+//         Expr::ApplyFunction { func, args, distinct, order_by } => Expr::ApplyFunction {
+//             func,
+//             args: args.into_iter().map(|e| f(transform_coalesce_case(e))).collect(),
+//             distinct,
+//             order_by,
+//         },
+//         Expr::RecursiveQuery(rc) => Expr::RecursiveQuery(std::sync::Arc::new(
+//             datafusion::logical_expr::expr::RecursiveQuery {
+//                 is_distinct: rc.is_distinct,
+//                 top_level: Box::new(f(transform_coalesce_case(*rc.top_level))),
+//                 first_level: Box::new(f(transform_coalesce_case(*rc.first_level))),
+//                 next_level: Box::new(f(transform_coalesce_case(*rc.next_level))),
+//             },
+//         )),
+//         Expr::NamedStructField { name, .. } => expr,
+//         Expr::TryCast { expr, data_type, .. } => Expr::TryCast {
+//             expr: Box::new(f(transform_coalesce_case(*expr))),
+//             data_type,
+//         },
+//         Expr::Cast { expr, data_type, .. } => Expr::Cast {
+//             expr: Box::new(f(transform_coalesce_case(*expr))),
+//             data_type,
+//         },
+//         Expr::OuterGroupingSet(_) => expr,
+//     }
+// }
 
 impl ScopedExpr {
     /// If this is an `Eval` node, return a reference to its scope.
@@ -1880,7 +2154,6 @@ fn rewrite_body_expr(planned: &mut PlannedOp, field_name: &str) {
                 logical_expr,
                 physical_expr,
                 projection,
-                eval_anyval_as_struct,
                 ..
             },
         ..
@@ -1889,7 +2162,6 @@ fn rewrite_body_expr(planned: &mut PlannedOp, field_name: &str) {
         let new_expr = col(crate::consts::BODY_FIELD_NAME).field(field_name);
         *logical_expr = new_expr.clone();
         *physical_expr = None; // reset lazy physical expr
-        *eval_anyval_as_struct = false;
         if let Ok(new_proj) = Projection::try_new(&new_expr) {
             *projection = new_proj;
         }

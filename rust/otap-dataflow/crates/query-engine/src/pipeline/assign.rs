@@ -1042,6 +1042,7 @@ impl PipelineStage for AssignPipelineStage {
 
             let mut eval_results = Vec::new();
             for source in &mut self.sources {
+                println!("source = {source:#?}");
                 let eval_result = source.execute_as_value(
                     &otap_batch,
                     &EvalContext::new(session_context, exec_state),

@@ -45,9 +45,6 @@ use crate::pipeline::expr::{
     ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
 use crate::pipeline::planner::AttributesIdentifier;
-use crate::pipeline::project::anyval::{
-    find_any_value_columns, project_any_value_columns, stitch_partitioned_results,
-};
 use crate::pipeline::project::{Projection, ProjectionOptions};
 use crate::pipeline::state::ExecutionState;
 
@@ -210,7 +207,6 @@ pub(super) fn eval_datafusion_expr_value(
             physical_expr,
             projection,
             projection_opts,
-            eval_anyval_as_struct,
             attr_key_case_sensitive,
             missing_data_passes,
         } => {
@@ -295,21 +291,22 @@ pub(super) fn eval_datafusion_expr_value(
                 source_rb.as_ref().clone()
             };
 
-            // check for AnyValue struct columns that need resolution
-            let any_value_indices = find_any_value_columns(projected_rb.schema_ref());
-
-            let result_vals = if any_value_indices.is_empty() || *eval_anyval_as_struct {
-                evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?
-            } else {
-                evaluate_with_anyval_partitions(
-                    logical_expr,
-                    physical_expr,
-                    projection_opts,
-                    eval_ctx,
-                    &projected_rb,
-                    &any_value_indices,
-                )?
-            };
+            // // check for AnyValue struct columns that need resolution
+            // let any_value_indices = find_any_value_columns(projected_rb.schema_ref());
+            //
+            // let result_vals = if any_value_indices.is_empty() || *eval_anyval_as_struct {
+            //     evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?
+            // } else {
+            //     evaluate_with_anyval_partitions(
+            //         logical_expr,
+            //         physical_expr,
+            //         projection_opts,
+            //         eval_ctx,
+            //         &projected_rb,
+            //         &any_value_indices,
+            //     )?
+            // };
+            let result_vals = evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?;
 
             // Derive scope from the result's shape for folded Eval nodes.
             // Only applies when the declared scope is Record (from visitor-folded
@@ -411,7 +408,6 @@ pub(super) fn join_and_eval_value(
         physical_expr,
         projection,
         projection_opts,
-        eval_anyval_as_struct,
         attr_key_case_sensitive: _,
         missing_data_passes,
     } = eval
@@ -632,39 +628,7 @@ fn evaluate_df_expr(
     Ok(result)
 }
 
-/// Evaluate a DataFusion expression on a RecordBatch that has AnyValue struct columns,
-/// using the split-evaluate-stitch pattern where each value type is evaluated as a separate
-/// partition and the results are then stitched back together.
-fn evaluate_with_anyval_partitions(
-    logical_expr: &Expr,
-    physical_expr: &mut Option<PhysicalExprRef>,
-    projection_opts: &ProjectionOptions,
-    eval_ctx: &EvalContext<'_>,
-    projected_rb: &RecordBatch,
-    any_value_indices: &[usize],
-) -> Result<ColumnarValue> {
-    let partitions = project_any_value_columns(projected_rb, any_value_indices)?;
-
-    if partitions.len() == 1 {
-        let partition = partitions.into_iter().next().expect("non-empty");
-        let batch = maybe_downcast_dicts(partition.batch, projection_opts)?;
-        evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &batch)
-    } else {
-        let total_rows = projected_rb.num_rows();
-        let mut partition_results = Vec::with_capacity(partitions.len());
-
-        for partition in partitions {
-            let batch = maybe_downcast_dicts(partition.batch, projection_opts)?;
-            let result = evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &batch)?;
-            let result_arr = result.into_array(batch.num_rows())?;
-            partition_results.push((result_arr, partition.original_row_ranges));
-        }
-
-        let stitched = stitch_partitioned_results(partition_results, total_rows)?;
-        Ok(ColumnarValue::Array(stitched))
-    }
-}
-
+///
 /// Convert a `ScopedValue` into a `JoinInput` for use with the join module.
 ///
 /// For root-scoped values, this looks up `scope_ids` and `resource_ids` from the root batch.
@@ -963,24 +927,6 @@ fn build_any_value_struct(filtered_batch: &RecordBatch) -> Result<StructArray> {
             cause: format!("failed to build AnyValue struct: {e}"),
         }
     })
-}
-
-/// Apply dictionary downcasting to a RecordBatch if `downcast_dicts` option is enabled.
-fn maybe_downcast_dicts(batch: RecordBatch, opts: &ProjectionOptions) -> Result<RecordBatch> {
-    if !opts.downcast_dicts {
-        return Ok(batch);
-    }
-
-    let schema = batch.schema();
-    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
-    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-
-    Projection::try_downcast_dicts(&mut fields, &mut columns)?;
-
-    Ok(RecordBatch::try_new(
-        Arc::new(Schema::new(fields)),
-        columns,
-    )?)
 }
 
 /// Converts the row order of the passed value to match the record batch associated with

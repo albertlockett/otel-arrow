@@ -424,11 +424,6 @@ pub(crate) enum LeafEval {
         /// Options for projection (e.g., whether to remove dictionary encoding).
         projection_opts: ProjectionOptions,
 
-        /// Whether to keep AnyValue columns as structs rather than splitting them into
-        /// concrete typed columns. True when the expression is a simple column reference
-        /// (e.g., `col("value")`).
-        eval_anyval_as_struct: bool,
-
         /// Whether attribute key matching should be case-sensitive. Only relevant for
         /// `DataScope::Attributes` scopes. When `false`, attribute key filtering uses
         /// case-insensitive comparison. Defaults to `true`.
@@ -472,7 +467,6 @@ impl LeafEval {
                 downcast_dicts: requires_dict_downcast,
                 ..Default::default()
             },
-            eval_anyval_as_struct: true,
             attr_key_case_sensitive: true,
             missing_data_passes: false,
         })
@@ -484,7 +478,6 @@ impl LeafEval {
         requires_dict_downcast: bool,
         attr_key_case_sensitive: bool,
     ) -> Result<Self> {
-        let eval_anyval_as_struct = matches!(logical_expr, Expr::Column(_));
         let missing_data_passes = matches!(logical_expr, Expr::IsNull(_));
         let projection = Projection::try_new(&logical_expr)?;
 
@@ -496,7 +489,6 @@ impl LeafEval {
                 downcast_dicts: requires_dict_downcast,
                 ..Default::default()
             },
-            eval_anyval_as_struct,
             attr_key_case_sensitive,
             missing_data_passes,
         })
