@@ -1322,8 +1322,7 @@ impl PipelineStage for AssignPipelineStage {
 
         // TODO no unwrap, etc
         let mut result = self.sources[0]
-            .execute_as_value(&otap_batch, &eval_ctx)
-            .unwrap()
+            .execute_as_value(&otap_batch, &eval_ctx)?
             .unwrap()
             .values
             // TODO: if the thing is supposed to be dict encoded, this scalar broadcast is wasteful
