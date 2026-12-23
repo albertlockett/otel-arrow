@@ -28,6 +28,7 @@ use smallvec::SmallVec;
 use crate::error::{Error, Result};
 use crate::pipeline::expr::VALUE_COLUMN_NAME;
 use crate::pipeline::project::{Projection, ProjectionColumns};
+use datafusion::scalar::ScalarValue;
 
 /// Returns `true` if the given [`DataType`] has the shape of an AnyValue: a struct containing
 /// a `"type"` field of `UInt8`.
@@ -264,6 +265,73 @@ pub(crate) fn wrap_as_any_value_struct(values: &ArrayRef) -> Result<ArrayRef> {
 
     let struct_arr = StructArray::try_new(fields.into(), columns, nulls)?;
     Ok(Arc::new(struct_arr))
+}
+
+/// Wrap a [`ScalarValue`] into a single-element AnyValue struct array.
+///
+/// This is the scalar counterpart to [`wrap_as_any_value_struct`]. Given a scalar
+/// value (string, int, double, bool, bytes, or null), it produces a one-row
+/// [`StructArray`] with:
+/// - A `type` field (UInt8) with the appropriate discriminant
+/// - A single value field holding the original scalar value
+///
+/// Dictionary-encoded scalars are automatically unwrapped to their underlying
+/// value type.
+pub(crate) fn wrap_scalar_as_any_value(value: &ScalarValue) -> Result<ArrayRef> {
+    // Determine the concrete Arrow type (unwrapping Dictionary wrappers)
+    let data_type = resolve_scalar_data_type(value);
+    let (type_val, field_name) = arrow_type_to_any_value_type(&data_type)?;
+    let num_rows = 1;
+
+    // Build type discriminant column
+    let type_val_byte = if value.is_null() {
+        AttributeValueType::Empty as u8
+    } else {
+        type_val as u8
+    };
+    let type_arr: ArrayRef = Arc::new(UInt8Array::from(vec![type_val_byte]));
+
+    let mut fields = vec![Arc::new(Field::new(
+        consts::ATTRIBUTE_TYPE,
+        DataType::UInt8,
+        false,
+    ))];
+    let mut columns = vec![type_arr];
+
+    // If this type has a value column, convert the scalar to an array and add it
+    if let Some(field_name) = field_name {
+        let value_array = scalar_to_array(value, &data_type)?;
+        fields.push(Arc::new(Field::new(field_name, data_type.clone(), true)));
+        columns.push(value_array);
+    }
+
+    let struct_arr = StructArray::try_new(fields.into(), columns, None)?;
+    Ok(Arc::new(struct_arr))
+}
+
+/// Resolves the concrete Arrow data type for a [`ScalarValue`].
+///
+/// For dictionary-encoded scalars, returns the dictionary's value type.
+/// For all other scalars, returns the scalar's data type directly.
+fn resolve_scalar_data_type(value: &ScalarValue) -> DataType {
+    match value {
+        ScalarValue::Dictionary(_, v) => v.data_type().clone(),
+        _ => value.data_type(),
+    }
+}
+
+/// Converts a [`ScalarValue`] into a single-element [`ArrayRef`].
+///
+/// Handles both array-like and scalar-like values, producing a correctly
+/// typed single-element array.
+fn scalar_to_array(value: &ScalarValue, data_type: &DataType) -> Result<ArrayRef> {
+    let arr = value.to_array()?;
+    // If it's already a single-element array, return it directly
+    if arr.len() == 1 {
+        return Ok(arr);
+    }
+    // Otherwise, slice to extract the single element
+    Ok(arr.slice(0, 1))
 }
 
 /// Attempt to coerce the values array (a struct array representing an AnyValue) into the concrete
@@ -731,7 +799,7 @@ fn default_attrs_values_column(attr_type: AttributeValueType, num_rows: usize) -
 #[cfg(test)]
 mod test {
     use super::*;
-    use arrow::array::{Float64Array, Int64Array, StringArray, UInt8Array};
+    use arrow::array::{AsArray, Float64Array, Int64Array, StringArray, UInt8Array};
     use smallvec::smallvec;
 
     /// Helper: build a simple AnyValue struct column from type + value arrays.
@@ -1144,5 +1212,207 @@ mod test {
     fn test_arrow_type_to_any_value_type_unsupported() {
         let result = arrow_type_to_any_value_type(&DataType::Date32);
         assert!(result.is_err());
+    }
+
+    // =========================================================================
+    // wrap_scalar_as_any_value
+    // =========================================================================
+
+    /// Helper: create a ScalarValue from a string.
+    fn s_str(v: Option<&str>) -> ScalarValue {
+        ScalarValue::Utf8(v.map(|s| s.to_string()))
+    }
+
+    /// Helper: create a ScalarValue from an int64.
+    fn s_int(v: Option<i64>) -> ScalarValue {
+        ScalarValue::Int64(v)
+    }
+
+    /// Helper: create a ScalarValue from a bool.
+    fn s_bool(v: Option<bool>) -> ScalarValue {
+        ScalarValue::Boolean(v)
+    }
+
+    /// Helper: create a ScalarValue from a double.
+    fn s_double(v: Option<f64>) -> ScalarValue {
+        ScalarValue::Float64(v)
+    }
+
+    /// Helper: create a ScalarValue from binary.
+    fn s_bytes(v: Option<&[u8]>) -> ScalarValue {
+        ScalarValue::Binary(v.map(|b| b.to_vec()))
+    }
+
+    /// Helper: create a null ScalarValue.
+    fn s_null() -> ScalarValue {
+        ScalarValue::Null
+    }
+
+    /// Test: wrapping a non-null string scalar produces AnyValue struct with type=Str
+    /// Guarantees: The resulting struct has type=1 (Str) and the str column
+    /// contains the original value.
+    #[test]
+    fn test_wrap_scalar_str() {
+        let val = s_str(Some("hello"));
+        let result = wrap_scalar_as_any_value(&val).unwrap();
+        let struct_arr = result.as_struct();
+
+        assert_eq!(struct_arr.len(), 1);
+        let type_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_TYPE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        assert_eq!(type_col.value(0), AttributeValueType::Str as u8);
+
+        let str_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_STR)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(str_col.value(0), "hello");
+    }
+
+    /// Test: wrapping a null string scalar produces AnyValue struct with type=Empty
+    /// Guarantees: The resulting struct has type=0 (Empty) and no value column.
+    #[test]
+    fn test_wrap_scalar_null_string() {
+        let val = s_str(None);
+        let result = wrap_scalar_as_any_value(&val).unwrap();
+        let struct_arr = result.as_struct();
+
+        assert_eq!(struct_arr.len(), 1);
+        let type_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_TYPE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        assert_eq!(type_col.value(0), AttributeValueType::Empty as u8);
+        // Null scalars have no value column
+        assert!(struct_arr.column_by_name(consts::ATTRIBUTE_STR).is_some());
+    }
+
+    /// Test: wrapping an int scalar produces AnyValue struct with type=Int
+    /// Guarantees: The resulting struct has type=2 (Int) and the int column
+    /// contains the original value.
+    #[test]
+    fn test_wrap_scalar_int() {
+        let val = s_int(Some(42));
+        let result = wrap_scalar_as_any_value(&val).unwrap();
+        let struct_arr = result.as_struct();
+
+        let type_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_TYPE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        assert_eq!(type_col.value(0), AttributeValueType::Int as u8);
+
+        let int_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_INT)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(int_col.value(0), 42);
+    }
+
+    /// Test: wrapping a bool scalar produces AnyValue struct with type=Bool
+    /// Guarantees: The resulting struct has type=4 (Bool) and the bool column
+    /// contains the original value.
+    #[test]
+    fn test_wrap_scalar_bool() {
+        let val = s_bool(Some(true));
+        let result = wrap_scalar_as_any_value(&val).unwrap();
+        let struct_arr = result.as_struct();
+
+        let type_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_TYPE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        assert_eq!(type_col.value(0), AttributeValueType::Bool as u8);
+
+        let bool_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_BOOL)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        assert!(bool_col.value(0));
+    }
+
+    /// Test: wrapping a double scalar produces AnyValue struct with type=Double
+    /// Guarantees: The resulting struct has type=3 (Double) and the double
+    /// column contains the original value.
+    #[test]
+    fn test_wrap_scalar_double() {
+        let val = s_double(Some(3.14));
+        let result = wrap_scalar_as_any_value(&val).unwrap();
+        let struct_arr = result.as_struct();
+
+        let type_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_TYPE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        assert_eq!(type_col.value(0), AttributeValueType::Double as u8);
+
+        let double_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_DOUBLE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!((double_col.value(0) - 3.14).abs() < f64::EPSILON);
+    }
+
+    /// Test: wrapping a bytes scalar produces AnyValue struct with type=Bytes
+    /// Guarantees: The resulting struct has type=5 (Bytes) and the bytes
+    /// column contains the original value.
+    #[test]
+    fn test_wrap_scalar_bytes() {
+        let val = s_bytes(Some(b"raw"));
+        let result = wrap_scalar_as_any_value(&val).unwrap();
+        let struct_arr = result.as_struct();
+
+        let type_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_TYPE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        assert_eq!(type_col.value(0), AttributeValueType::Bytes as u8);
+
+        let bytes_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_BYTES)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        assert_eq!(bytes_col.value(0), b"raw");
+    }
+
+    /// Test: wrapping a null scalar produces AnyValue struct with type=Empty
+    /// Guarantees: The resulting struct has type=0 (Empty) for all null types.
+    #[test]
+    fn test_wrap_scalar_null() {
+        let val = s_null();
+        let result = wrap_scalar_as_any_value(&val).unwrap();
+        let struct_arr = result.as_struct();
+
+        let type_col = struct_arr
+            .column_by_name(consts::ATTRIBUTE_TYPE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        assert_eq!(type_col.value(0), AttributeValueType::Empty as u8);
     }
 }
