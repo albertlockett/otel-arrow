@@ -17,7 +17,9 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, StructArray, UInt8Array};
 use arrow::buffer::NullBuffer;
 use arrow::compute::cast as arrow_cast;
+use arrow::compute::cast_with_options;
 use arrow::datatypes::{DataType, Field};
+use arrow::compute::CastOptions;
 use datafusion::common::exec_err;
 use datafusion::error::DataFusionError;
 use datafusion::error::Result;
@@ -203,20 +205,47 @@ fn dispatch_cast_anyval_to_type(
     num_rows: usize,
     target_type: &DataType,
 ) -> Result<ArrayRef> {
+    // First, determine which variant columns are actually used by at least one
+    // row in this batch. A variant at index `vi` is used if any row's type tag
+    // maps to it.
+    let mut variant_used = vec![false; variant_cols.len()];
+    for i in 0..num_rows {
+        if type_arr.is_null(i) {
+            continue;
+        }
+        if let Some(vi) = variant_col_index(type_arr.value(i)) {
+            variant_used[vi] = true;
+        }
+    }
+
+    let options = CastOptions {
+        safe: false, // return errors instead of nulls for incompatible casts
+        ..CastOptions::default()
+    };
+
     // For each variant column, try to cast to the target type.
-    // If a variant's type can't be cast to the target, mark it as unusable
-    // (None in variant_casted). Rows that dispatch to unusable variants
-    // will become null.
+    // - If the variant is actually used by at least one row and cast fails → error
+    // - If the variant is unused, silent failure is OK (no row will dispatch there)
     let mut variant_casted: Vec<Option<ArrayRef>> = Vec::with_capacity(variant_cols.len());
-    for col in variant_cols.iter() {
+    for (i, col) in variant_cols.iter().enumerate() {
         variant_casted.push(match col {
-            Some(arr) => {
-                match arrow_cast(arr, target_type) {
+            Some(arr) if !arr.is_empty() => {
+                match cast_with_options(arr, target_type, &options) {
                     Ok(cast) => Some(cast),
-                    Err(_) => None, // Can't cast this variant → rows dispatching here become null
+                    Err(e) if variant_used[i] => {
+                        // Variant is actually used by some rows → propagate the error
+                        return Err(DataFusionError::ArrowError(
+                            Box::new(e),
+                            Some(format!(
+                                "cannot cast anyval variant {i} (used by some rows) to {:?}",
+                                target_type
+                            )),
+                        ));
+                    }
+                    Err(_) => None, // unused variant can't be cast → silently discard
                 }
             }
-            None => None,
+            _ => None, // column is missing or empty
         });
     }
 
@@ -485,18 +514,18 @@ mod tests {
         assert_eq!(arr.value(1), 0.0);
     }
 
-    /// Scenario: mixed type values in a single batch
-    /// Guarantees: each row is dispatched to the correct variant column
+    /// Scenario: mixed type values in a single batch (all castable to Int64)
+    /// Guarantees: each row is dispatched to the correct variant column and cast
     #[test]
     fn test_cast_mixed_types_to_int() {
-        // Int=10, Double=2.5→2, Bool=true→1, Str→null (can't cast str to int)
+        // Int=10, Double=2.5→2, Bool=true→1
         let input = make_anyval_struct(
-            &[2, 3, 4, 1],
-            &[None, None, None, Some("hi")],
-            &[Some(10), None, None, None],
-            &[None, Some(2.5), None, None],
-            &[None, None, Some(true), None],
-            &[None, None, None, None],
+            &[2, 3, 4],
+            &[None, None, None],
+            &[Some(10), None, None],
+            &[None, Some(2.5), None],
+            &[None, None, Some(true)],
+            &[None, None, None],
         );
 
         let result = cast_anyval_to_type(&input, &DataType::Int64).unwrap();
@@ -505,7 +534,6 @@ mod tests {
         assert!(!arr.is_null(0));
         assert_eq!(arr.value(1), 2); // 2.5 truncated
         assert_eq!(arr.value(2), 1); // true → 1
-        assert!(arr.is_null(3));     // str can't cast to int
     }
 
     /// Scenario: non-AnyValue input → delegates to Arrow cast
