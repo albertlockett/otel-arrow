@@ -16,17 +16,17 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, StructArray, UInt8Array};
 use arrow::buffer::NullBuffer;
+use arrow::compute::CastOptions;
 use arrow::compute::cast as arrow_cast;
 use arrow::compute::cast_with_options;
 use arrow::datatypes::{DataType, Field};
-use arrow::compute::CastOptions;
 use datafusion::common::exec_err;
 use datafusion::error::DataFusionError;
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{
-    ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use datafusion::scalar::ScalarValue;
 use otel_arrow_dfe_pdata::schema::consts;
@@ -48,7 +48,9 @@ pub struct AnyValCastFunc {
 /// `target_type`.  For non-AnyValue inputs it delegates to Arrow's `cast`.
 pub fn anyval_cast(inner: Expr, target_type: DataType) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(
-        Arc::new(ScalarUDF::new_from_shared_impl(Arc::new(AnyValCastFunc::new(target_type)))),
+        Arc::new(ScalarUDF::new_from_shared_impl(Arc::new(
+            AnyValCastFunc::new(target_type),
+        ))),
         vec![inner],
     ))
 }
@@ -82,10 +84,7 @@ impl ScalarUDFImpl for AnyValCastFunc {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let args = args.args;
         if args.is_empty() {
-            return exec_err!(
-                "{} function requires 1 argument, found 0",
-                self.name()
-            );
+            return exec_err!("{} function requires 1 argument, found 0", self.name());
         }
 
         let arg = &args[0];
@@ -176,7 +175,14 @@ fn cast_anyval_to_type(input: &ArrayRef, target_type: &DataType) -> Result<Array
     .map(|name| struct_arr.column_by_name(*name).cloned())
     .collect();
 
-    dispatch_cast_anyval_to_type(struct_arr, type_arr, &variant_cols, &struct_nulls, num_rows, target_type)
+    dispatch_cast_anyval_to_type(
+        struct_arr,
+        type_arr,
+        &variant_cols,
+        &struct_nulls,
+        num_rows,
+        target_type,
+    )
 }
 
 // TODO: the way this is implement sucks and was vibe-coded with no feedback to
@@ -186,12 +192,12 @@ fn cast_anyval_to_type(input: &ArrayRef, target_type: &DataType) -> Result<Array
 /// Returns `None` for types that produce null (Empty, Map, Slice).
 fn variant_col_index(t: u8) -> Option<usize> {
     match t {
-        1 => Some(0),  // Str
-        2 => Some(1),  // Int
-        3 => Some(2),  // Double
-        4 => Some(3),  // Bool
-        7 => Some(4),  // Bytes
-        _ => None,     // Empty(0), Map(5), Slice(6)
+        1 => Some(0), // Str
+        2 => Some(1), // Int
+        3 => Some(2), // Double
+        4 => Some(3), // Bool
+        7 => Some(4), // Bytes
+        _ => None,    // Empty(0), Map(5), Slice(6)
     }
 }
 
@@ -273,10 +279,7 @@ fn dispatch_cast_anyval_to_type(
     let mut valid_bits: Vec<bool> = Vec::with_capacity(num_rows);
 
     for i in 0..num_rows {
-        let is_null = struct_nulls
-            .as_ref()
-            .map_or(false, |n| n.is_null(i))
-            || type_arr.is_null(i);
+        let is_null = struct_nulls.as_ref().map_or(false, |n| n.is_null(i)) || type_arr.is_null(i);
 
         if is_null {
             indices_data.push(-1);
@@ -309,12 +312,16 @@ fn dispatch_cast_anyval_to_type(
 
     // Build a concatenated array from only the usable casted variants
     let concat_arr = arrow::compute::concat(
-        &usable.iter().map(|&(_, arr)| &**arr as &dyn Array).collect::<Vec<_>>(),
+        &usable
+            .iter()
+            .map(|&(_, arr)| &**arr as &dyn Array)
+            .collect::<Vec<_>>(),
     )
     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
 
     let validity = NullBuffer::from(valid_bits);
-    let indices_arr = arrow::array::Int64Array::new(indices_data.into_iter().collect(), Some(validity));
+    let indices_arr =
+        arrow::array::Int64Array::new(indices_data.into_iter().collect(), Some(validity));
 
     let result = arrow::compute::take(&concat_arr, &indices_arr, None)
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
@@ -341,9 +348,7 @@ fn make_null_array(dt: &DataType, length: usize) -> ArrayRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{
-        BooleanArray, Float64Array, Int64Array, StringArray, UInt8Array,
-    };
+    use arrow::array::{BooleanArray, Float64Array, Int64Array, StringArray, UInt8Array};
     use arrow::datatypes::Fields;
 
     /// Helper: build an AnyValue StructArray from per-variant arrays.
@@ -422,14 +427,7 @@ mod tests {
     /// Guarantees: fractional part is truncated toward zero
     #[test]
     fn test_cast_double_to_int() {
-        let input = make_anyval_struct(
-            &[3],
-            &[None],
-            &[None],
-            &[Some(3.7)],
-            &[None],
-            &[None],
-        );
+        let input = make_anyval_struct(&[3], &[None], &[None], &[Some(3.7)], &[None], &[None]);
 
         let result = cast_anyval_to_type(&input, &DataType::Int64).unwrap();
         let arr = result.as_any().downcast_ref::<Int64Array>().unwrap();

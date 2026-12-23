@@ -689,7 +689,8 @@ impl AssignPipelineStage {
                 let arr = s.to_array()?;
                 // TODO - this function doesn't have a very efficient implementation.
                 // consider something bespoke for this.
-                let coerced = attempt_coerce_value_column_from_any_value_struct_column(&arr).unwrap();
+                let coerced =
+                    attempt_coerce_value_column_from_any_value_struct_column(&arr).unwrap();
                 let scalar = ScalarValue::try_from_array(coerced.as_ref(), 0).unwrap();
                 scoped_value.values = ColumnarValue::Scalar(scalar);
             }
@@ -1054,13 +1055,11 @@ impl PipelineStage for AssignPipelineStage {
 
             let mut eval_results = Vec::new();
             for source in &mut self.sources {
-                println!("source = {source:#?}");
                 let eval_result = source.execute_as_value(
                     &otap_batch,
                     &EvalContext::new(session_context, exec_state),
                 )?;
 
-                println!("eval_result = {:#?}", eval_result);
                 eval_results.push(eval_result);
             }
 

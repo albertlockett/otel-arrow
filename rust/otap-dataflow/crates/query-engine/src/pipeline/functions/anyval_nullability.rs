@@ -102,10 +102,7 @@ impl ScalarUDFImpl for AnyvalNullabilityFunc {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let args = args.args;
         if args.is_empty() {
-            return exec_err!(
-                "{} function requires 1 argument, found 0",
-                self.name()
-            );
+            return exec_err!("{} function requires 1 argument, found 0", self.name());
         }
 
         match &args[0] {
@@ -159,10 +156,16 @@ fn resolve_anyval_nullability_struct(arr: &ArrayRef) -> Result<ArrayRef> {
     };
 
     // Compare type column with 0: type != 0 produces a BooleanArray.
-    let type_ne_zero = neq(type_col, &UInt8Array::new_scalar(AttributeValueType::Empty as u8))?;
+    let type_ne_zero = neq(
+        type_col,
+        &UInt8Array::new_scalar(AttributeValueType::Empty as u8),
+    )?;
 
     // Extract the type-validity BooleanBuffer from the BooleanArray.
-    let bool_arr = type_ne_zero.as_any().downcast_ref::<BooleanArray>().unwrap();
+    let bool_arr = type_ne_zero
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap();
     let type_validity = get_validity_buffer(bool_arr, num_rows);
 
     // Combined validity: both struct and type != 0 must be true (AND).
@@ -177,7 +180,11 @@ fn resolve_anyval_nullability_struct(arr: &ArrayRef) -> Result<ArrayRef> {
 
     // Reconstruct with modified nulls.
     let (fields, columns, _) = struct_arr.clone().into_parts();
-    Ok(Arc::new(StructArray::try_new(fields, columns, combined_nulls)?))
+    Ok(Arc::new(StructArray::try_new(
+        fields,
+        columns,
+        combined_nulls,
+    )?))
 }
 
 /// Extract the validity BooleanBuffer from a BooleanArray.
@@ -208,7 +215,10 @@ mod test {
     use std::sync::Arc;
 
     /// Invoke the UDF on an array and return the resulting array.
-    fn invoke_array(arr: ArrayRef, num_rows: usize) -> Result<ArrayRef, datafusion::common::DataFusionError> {
+    fn invoke_array(
+        arr: ArrayRef,
+        num_rows: usize,
+    ) -> Result<ArrayRef, datafusion::common::DataFusionError> {
         let func = AnyvalNullabilityFunc::new();
         let dt = arr.data_type().clone();
         let result = func.invoke_with_args(ScalarFunctionArgs {
@@ -241,7 +251,8 @@ mod test {
     #[test]
     fn test_promotes_empty_type_to_null() {
         let type_col = UInt8Array::from(vec![0u8, 1u8, 0u8, 1u8]);
-        let str_col = Arc::new(Int32Array::from(vec![None, Some(100), None, Some(200)])) as ArrayRef;
+        let str_col =
+            Arc::new(Int32Array::from(vec![None, Some(100), None, Some(200)])) as ArrayRef;
         let fields = Fields::from(vec![
             Field::new("type", DataType::UInt8, false),
             Field::new("str", DataType::Int32, true),
@@ -287,7 +298,10 @@ mod test {
         // Row 0: struct valid, type=0 -> null
         assert!(result_struct.is_null(0), "row 0 should be null (type=0)");
         // Row 1: struct null -> null
-        assert!(result_struct.is_null(1), "row 1 should be null (struct null)");
+        assert!(
+            result_struct.is_null(1),
+            "row 1 should be null (struct null)"
+        );
         // Row 2: struct valid, type!=0 -> valid
         assert!(!result_struct.is_null(2), "row 2 should be valid");
     }
@@ -337,27 +351,24 @@ mod test {
         let type_col = UInt8Array::from(vec![0u8]);
         let fields = Fields::from(vec![Field::new("type", DataType::UInt8, false)]);
         let columns: Vec<ArrayRef> = vec![Arc::new(type_col)];
-        let struct_arr = make_struct(
-            fields.clone(),
-            columns,
-            Some(NullBuffer::from(vec![true])),
-        );
+        let struct_arr = make_struct(fields.clone(), columns, Some(NullBuffer::from(vec![true])));
         let arr: ArrayRef = Arc::new(struct_arr);
         let scalar = ScalarValue::try_from_array(&arr, 0).unwrap();
 
         let func = AnyvalNullabilityFunc::new();
-        let result = func.invoke_with_args(ScalarFunctionArgs {
-            args: vec![ColumnarValue::Scalar(scalar)],
-            arg_fields: vec![Arc::new(Field::new(
-                "input",
-                DataType::Struct(fields.iter().map(Arc::clone).collect()),
-                true,
-            ))],
-            number_rows: 1,
-            return_field: Arc::new(Field::new("output", DataType::Null, true)),
-            config_options: Arc::new(ConfigOptions::default()),
-        })
-        .unwrap();
+        let result = func
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Scalar(scalar)],
+                arg_fields: vec![Arc::new(Field::new(
+                    "input",
+                    DataType::Struct(fields.iter().map(Arc::clone).collect()),
+                    true,
+                ))],
+                number_rows: 1,
+                return_field: Arc::new(Field::new("output", DataType::Null, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+            })
+            .unwrap();
 
         match result {
             ColumnarValue::Scalar(sv) => {
@@ -374,27 +385,24 @@ mod test {
         let type_col = UInt8Array::from(vec![1u8]);
         let fields = Fields::from(vec![Field::new("type", DataType::UInt8, false)]);
         let columns: Vec<ArrayRef> = vec![Arc::new(type_col)];
-        let struct_arr = make_struct(
-            fields.clone(),
-            columns,
-            Some(NullBuffer::from(vec![true])),
-        );
+        let struct_arr = make_struct(fields.clone(), columns, Some(NullBuffer::from(vec![true])));
         let arr: ArrayRef = Arc::new(struct_arr);
         let scalar = ScalarValue::try_from_array(&arr, 0).unwrap();
 
         let func = AnyvalNullabilityFunc::new();
-        let result = func.invoke_with_args(ScalarFunctionArgs {
-            args: vec![ColumnarValue::Scalar(scalar)],
-            arg_fields: vec![Arc::new(Field::new(
-                "input",
-                DataType::Struct(fields.iter().map(Arc::clone).collect()),
-                true,
-            ))],
-            number_rows: 1,
-            return_field: Arc::new(Field::new("output", DataType::Null, true)),
-            config_options: Arc::new(ConfigOptions::default()),
-        })
-        .unwrap();
+        let result = func
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Scalar(scalar)],
+                arg_fields: vec![Arc::new(Field::new(
+                    "input",
+                    DataType::Struct(fields.iter().map(Arc::clone).collect()),
+                    true,
+                ))],
+                number_rows: 1,
+                return_field: Arc::new(Field::new("output", DataType::Null, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+            })
+            .unwrap();
 
         match result {
             ColumnarValue::Scalar(sv) => {

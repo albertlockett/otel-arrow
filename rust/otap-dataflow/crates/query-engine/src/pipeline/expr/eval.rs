@@ -307,7 +307,8 @@ pub(super) fn eval_datafusion_expr_value(
             //         &any_value_indices,
             //     )?
             // };
-            let result_vals = evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?;
+            let result_vals =
+                evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?;
 
             // Derive scope from the result's shape for folded Eval nodes.
             // Only applies when the declared scope is Record (from visitor-folded

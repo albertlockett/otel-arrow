@@ -23,14 +23,12 @@ use arrow::datatypes::DataType;
 use arrow::datatypes::Field;
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::CaseExpr;
 use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
-use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
 
-use crate::pipeline::project::anyval::{
-    is_any_value_data_type, wrap_scalar_as_any_value,
-};
+use crate::pipeline::project::anyval::{is_any_value_data_type, wrap_scalar_as_any_value};
 
 // ---------------------------------------------------------------------------
 // CoalesceCaseHandler
@@ -88,7 +86,9 @@ impl PhysicalExpr for CoalesceCaseHandler {
                 "CoalesceCaseHandler::with_new_children expects exactly 1 child".to_string(),
             ));
         }
-        Ok(Arc::new(Self { inner: children.into_iter().next().unwrap() }))
+        Ok(Arc::new(Self {
+            inner: children.into_iter().next().unwrap(),
+        }))
     }
 
     fn data_type(&self, input_schema: &arrow::datatypes::Schema) -> Result<DataType> {
@@ -177,7 +177,9 @@ impl PhysicalExpr for AnyValueCoerceExpr {
                 "AnyValueCoerceExpr::with_new_children expects exactly 1 child".to_string(),
             ));
         }
-        Ok(Arc::new(Self { inner: children.into_iter().next().unwrap() }))
+        Ok(Arc::new(Self {
+            inner: children.into_iter().next().unwrap(),
+        }))
     }
 
     fn data_type(&self, input_schema: &arrow::datatypes::Schema) -> Result<DataType> {
@@ -196,7 +198,11 @@ impl PhysicalExpr for AnyValueCoerceExpr {
 
     fn return_field(&self, input_schema: &arrow::datatypes::Schema) -> Result<Arc<Field>> {
         let dt = self.data_type(input_schema)?;
-        Ok(Arc::new(Field::new("anyval_coerce", dt, self.nullable(input_schema)?)))
+        Ok(Arc::new(Field::new(
+            "anyval_coerce",
+            dt,
+            self.nullable(input_schema)?,
+        )))
     }
 
     fn evaluate(&self, batch: &arrow::array::RecordBatch) -> Result<ColumnarValue> {
@@ -247,17 +253,21 @@ impl PhysicalExpr for AnyValueCoerceExpr {
 /// - `"type"` field (UInt8)
 /// - A single value field matching the inner type (e.g. `"str"` for Utf8, `"int"` for Int64)
 fn anyval_struct_type(inner_dt: &DataType) -> DataType {
-    let (type_val, field_name) = crate::pipeline::project::anyval::arrow_type_to_any_value_type(inner_dt).unwrap_or_else(|_| {
-        (otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType::Str, Some("str"))
+    let (type_val, field_name) = crate::pipeline::project::anyval::arrow_type_to_any_value_type(
+        inner_dt,
+    )
+    .unwrap_or_else(|_| {
+        (
+            otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType::Str,
+            Some("str"),
+        )
     });
 
-    let mut fields = vec![
-        Arc::new(Field::new(
-            otel_arrow_dfe_pdata::schema::consts::ATTRIBUTE_TYPE,
-            DataType::UInt8,
-            false,
-        )),
-    ];
+    let mut fields = vec![Arc::new(Field::new(
+        otel_arrow_dfe_pdata::schema::consts::ATTRIBUTE_TYPE,
+        DataType::UInt8,
+        false,
+    ))];
 
     if let Some(name) = field_name {
         fields.push(Arc::new(Field::new(name, inner_dt.clone(), true)));
@@ -309,10 +319,12 @@ fn wrap_array_as_any_value(values: &ArrayRef) -> Result<ArrayRef> {
     if let Some(nulls) = &nulls {
         let mut last_valid_end = 0;
         for (start, end) in nulls.valid_slices() {
-            types[last_valid_end..start].fill(otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType::Empty as u8);
+            types[last_valid_end..start]
+                .fill(otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType::Empty as u8);
             last_valid_end = end;
         }
-        types[last_valid_end..num_rows].fill(otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType::Empty as u8);
+        types[last_valid_end..num_rows]
+            .fill(otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType::Empty as u8);
     }
 
     let type_arr: ArrayRef = Arc::new(arrow::array::UInt8Array::from(types));
@@ -325,7 +337,11 @@ fn wrap_array_as_any_value(values: &ArrayRef) -> Result<ArrayRef> {
     let mut columns = vec![type_arr];
 
     if let Some(field_name) = field_name {
-        fields.push(Arc::new(Field::new(field_name, values.data_type().clone(), true)));
+        fields.push(Arc::new(Field::new(
+            field_name,
+            values.data_type().clone(),
+            true,
+        )));
         columns.push(Arc::clone(values));
     }
 
@@ -340,9 +356,7 @@ fn wrap_array_as_any_value(values: &ArrayRef) -> Result<ArrayRef> {
 // For each CaseExpr, it inspects the THEN branches and wraps non-AnyValue
 // ones in AnyValueCoerceExpr so all branches have compatible return types.
 
-pub fn rewrite_case_expr(
-    expr: Arc<dyn PhysicalExpr>,
-) -> Result<Arc<dyn PhysicalExpr>> {
+pub fn rewrite_case_expr(expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
     let transformed = expr.transform_up(|node| {
         if !node.is::<CaseExpr>() {
             return Ok(Transformed::no(node));
@@ -382,14 +396,19 @@ pub fn rewrite_case_expr(
 
         for (cond, val) in case_expr_ref.when_then_expr() {
             // Check if this THEN value is a non-AnyValue type that we can coerce
-            let val_dt = val.data_type(&empty_schema).unwrap_or_else(|_| DataType::Null);
+            let val_dt = val
+                .data_type(&empty_schema)
+                .unwrap_or_else(|_| DataType::Null);
             // Skip wrapping for Null type (can't determine actual type from empty schema)
             // or for types that are already AnyValue struct
             if val_dt != DataType::Null
                 && !is_any_value_data_type(&val_dt)
                 && is_coerceable_to_anyval(&val_dt)
             {
-                new_when_then.push((Arc::clone(cond), Arc::new(AnyValueCoerceExpr::new(Arc::clone(val)))));
+                new_when_then.push((
+                    Arc::clone(cond),
+                    Arc::new(AnyValueCoerceExpr::new(Arc::clone(val))),
+                ));
                 any_wrapped = true;
             } else {
                 new_when_then.push((Arc::clone(cond), Arc::clone(val)));
@@ -399,7 +418,9 @@ pub fn rewrite_case_expr(
         // Rebuild ELSE expression if present
         let new_else: Option<Arc<dyn PhysicalExpr>> = if has_else {
             let else_child = case_expr_ref.else_expr().cloned().unwrap();
-            let else_dt = else_child.data_type(&empty_schema).unwrap_or_else(|_| DataType::Null);
+            let else_dt = else_child
+                .data_type(&empty_schema)
+                .unwrap_or_else(|_| DataType::Null);
             if else_dt != DataType::Null
                 && !is_any_value_data_type(&else_dt)
                 && is_coerceable_to_anyval(&else_dt)
@@ -415,13 +436,11 @@ pub fn rewrite_case_expr(
 
         if any_wrapped {
             // Rebuild the CaseExpr with wrapped THEN branches
-            let rebuilt = CaseExpr::try_new(
-                case_expr_ref.expr().cloned(),
-                new_when_then,
-                new_else,
-            );
+            let rebuilt = CaseExpr::try_new(case_expr_ref.expr().cloned(), new_when_then, new_else);
             match rebuilt {
-                Ok(case_expr) => Ok(Transformed::yes(Arc::new(case_expr) as Arc<dyn PhysicalExpr>)),
+                Ok(case_expr) => Ok(Transformed::yes(
+                    Arc::new(case_expr) as Arc<dyn PhysicalExpr>
+                )),
                 Err(_) => {
                     // Fall back to wrapping the whole CASE
                     let wrapped: Arc<dyn PhysicalExpr> =
@@ -465,21 +484,16 @@ mod test {
     #[test]
     fn test_transform_finds_case_expr() {
         let schema = test_schema();
-        let df_schema =
-            datafusion::common::DFSchema::try_from(schema.as_ref().clone()).unwrap();
+        let df_schema = datafusion::common::DFSchema::try_from(schema.as_ref().clone()).unwrap();
         let ctx = SessionContext::new();
 
         // Build a CASE expression: CASE WHEN a > 0 THEN b ELSE c END
-        let logical_expr = datafusion::logical_expr::Expr::Case(
-            datafusion::logical_expr::Case::new(
+        let logical_expr =
+            datafusion::logical_expr::Expr::Case(datafusion::logical_expr::Case::new(
                 None,
-                vec![(
-                    Box::new(col("a").gt(lit(0))),
-                    Box::new(col("b")),
-                )],
+                vec![(Box::new(col("a").gt(lit(0))), Box::new(col("b")))],
                 Some(Box::new(col("c"))),
-            ),
-        );
+            ));
 
         // Create physical expression
         let physical_expr: Arc<dyn PhysicalExpr> = create_physical_expr(
@@ -491,7 +505,8 @@ mod test {
         .unwrap();
 
         // Verify the original tree contains a CaseExpr
-        let has_case = physical_expr.exists(|node| Ok(node.is::<CaseExpr>()))
+        let has_case = physical_expr
+            .exists(|node| Ok(node.is::<CaseExpr>()))
             .unwrap();
         assert!(has_case, "expected tree to contain a CaseExpr");
 
@@ -499,9 +514,11 @@ mod test {
         let rewritten = rewrite_case_expr(physical_expr).unwrap();
 
         // Verify the rewritten tree root is now CoalesceCaseHandler or CaseExpr
-        let has_handler = rewritten.is::<CoalesceCaseHandler>()
-            || rewritten.is::<CaseExpr>();
-        assert!(has_handler, "expected root to be CoalesceCaseHandler or CaseExpr after rewrite");
+        let has_handler = rewritten.is::<CoalesceCaseHandler>() || rewritten.is::<CaseExpr>();
+        assert!(
+            has_handler,
+            "expected root to be CoalesceCaseHandler or CaseExpr after rewrite"
+        );
     }
 
     /// Test: evaluate through the wrapper produces same result as original
@@ -510,21 +527,16 @@ mod test {
     #[tokio::test]
     async fn test_wrapper_evaluate_delegates() {
         let schema = test_schema();
-        let df_schema =
-            datafusion::common::DFSchema::try_from(schema.as_ref().clone()).unwrap();
+        let df_schema = datafusion::common::DFSchema::try_from(schema.as_ref().clone()).unwrap();
         let ctx = SessionContext::new();
 
         // Build: CASE WHEN a > 0 THEN b ELSE -1 END
-        let logical_expr = datafusion::logical_expr::Expr::Case(
-            datafusion::logical_expr::Case::new(
+        let logical_expr =
+            datafusion::logical_expr::Expr::Case(datafusion::logical_expr::Case::new(
                 None,
-                vec![(
-                    Box::new(col("a").gt(lit(0))),
-                    Box::new(col("b")),
-                )],
+                vec![(Box::new(col("a").gt(lit(0))), Box::new(col("b")))],
                 Some(Box::new(lit(-1i32))),
-            ),
-        );
+            ));
 
         let physical_expr: Arc<dyn PhysicalExpr> = create_physical_expr(
             &logical_expr,
@@ -540,8 +552,8 @@ mod test {
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![
-                Arc::new(Int32Array::from(vec![1, -1, 0])),   // a
-                Arc::new(Int32Array::from(vec![10, 20, 30])), // b
+                Arc::new(Int32Array::from(vec![1, -1, 0])),       // a
+                Arc::new(Int32Array::from(vec![10, 20, 30])),     // b
                 Arc::new(StringArray::from(vec!["x", "y", "z"])), // c
             ],
         )

@@ -47,8 +47,9 @@ use crate::pipeline::expr::{
     DataScope, JoinKind, LeafEval, MissingDataBehaviour, RootParentStruct, ScopedExpr,
     ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
-use crate::pipeline::functions::anyval_to_concrete::{AnyValToConcreteFunc, any_val_to_concrete};
 use crate::pipeline::functions::anyval_nullability::anyval_nullability;
+use crate::pipeline::functions::anyval_to_concrete::{AnyValToConcreteFunc, any_val_to_concrete};
+use crate::pipeline::functions::arith::anyval_arith;
 use crate::pipeline::functions::compare::CompareFunc;
 use crate::pipeline::functions::de_dictionary::de_dict;
 use crate::pipeline::functions::expr_fn::contains;
@@ -602,18 +603,15 @@ impl<'a> ExprPlanner<'a> {
             }
         };
 
-        // otherwise evaluate both sides as OTAP query-engine exprs and join the results
+        // Use the AnyValue-aware arithmetic UDF instead of DataFusion's built-in binary ops,
+        // so that AnyValue struct columns are properly dispatched per-row.
         let expr = ScopedExpr::JoinAndEval {
             children: vec![left.expr, right.expr],
             join_kind: JoinKind::Inner,
             short_circuit: None,
             missing_data: MissingDataBehaviour::PropagateMissing,
             eval: LeafEval::new_df_expr(
-                Expr::BinaryExpr(BinaryExpr::new(
-                    Box::new(col(arg_column_name(0))),
-                    operator,
-                    Box::new(col(arg_column_name(1))),
-                )),
+                anyval_arith(col(arg_column_name(0)), operator, col(arg_column_name(1))),
                 true,
             )?,
         };
@@ -1345,10 +1343,7 @@ impl<'a> ExprPlanner<'a> {
         haystack_expr = any_val_to_concrete(haystack_expr, AttributeValueType::Str);
 
         let eval = if has_body_field {
-            LeafEval::new_df_expr_anyval_as_struct(
-                regex_match_expr(pattern, haystack_expr),
-                false,
-            )?
+            LeafEval::new_df_expr_anyval_as_struct(regex_match_expr(pattern, haystack_expr), false)?
         } else {
             LeafEval::new_df_expr_with_key_case(
                 regex_match_expr(pattern, haystack_expr),
@@ -1720,7 +1715,8 @@ impl<'a> ExprPlanner<'a> {
 /// Check if a column name matches the `arg_N` pattern (N is a non-negative integer).
 fn is_arg_column(name: &str) -> bool {
     let prefix = "arg_";
-    name.strip_prefix(prefix).map_or(false, |rest| rest.parse::<usize>().is_ok())
+    name.strip_prefix(prefix)
+        .map_or(false, |rest| rest.parse::<usize>().is_ok())
 }
 
 // /// Recursively walk an expression tree, applying `f` to all sub-expressions.
@@ -2387,13 +2383,10 @@ mod test {
 
         let planned = planner.plan_scalar(&expr, &[]).unwrap();
 
-        // same scope (root + scalar) -> single Eval with Root scope
+        // same scope (root + scalar) -> JoinAndEval with AnyValue arithmetic UDF
         assert!(matches!(
             planned.expr,
-            ScopedExpr::Eval {
-                scope: DataScope::Record,
-                ..
-            }
+            ScopedExpr::JoinAndEval { .. }
         ));
 
         // execute and verify: severity_numbers are [13, 17, 13], +2 = [15, 19, 15]
@@ -2450,13 +2443,10 @@ mod test {
 
         let op = planner.plan_logical(&logical, &[]).unwrap();
 
-        // same scope (root + scalar) -> single Eval with Root scope
+        // same scope (root + scalar) -> JoinAndEval
         assert!(matches!(
             op,
-            ScopedExpr::Eval {
-                scope: DataScope::Record,
-                ..
-            }
+            ScopedExpr::JoinAndEval { .. }
         ));
 
         // execute and verify: rows 0 and 2 have severity_text="WARN"
