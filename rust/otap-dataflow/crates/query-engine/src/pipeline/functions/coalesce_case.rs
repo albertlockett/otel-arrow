@@ -367,29 +367,20 @@ pub fn rewrite_case_expr(
             return Ok(Transformed::yes(wrapped));
         }
 
-        // Determine which indices are THEN branches
-        // Structure: [base_expr?, when_0, then_0, when_1, then_1, ..., else_expr?]
+        // Determine if there's a base expression and/or else expression
         let has_base = case_expr_ref.expr().is_some();
         let has_else = case_expr_ref.else_expr().is_some();
-        let num_when_then = if has_base && has_else {
-            (children.len() - 2) / 2
-        } else if has_base || has_else {
-            (children.len() - 1) / 2
-        } else {
-            children.len() / 2
-        };
 
         // Build an empty schema for type checks (we only need it to get field types)
         let empty_schema = arrow::datatypes::Schema::new(Vec::<Field>::new());
 
-        // Walk through the structure to determine which THEN branches need wrapping.
-        // Structure: [base_expr?, when_0, then_0, when_1, then_1, ..., else_expr?]
-        // We rebuild the CaseExpr using CaseExpr::try_new so we don't need
-        // with_new_children (which requires Arc<Self>).
+        // Build new WHEN/THEN pairs by directly iterating over when_then_expr.
+        // We only ever wrap THEN values (never WHEN conditions).
+        let mut new_when_then: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> =
+            Vec::with_capacity(case_expr_ref.when_then_expr().len());
         let mut any_wrapped = false;
-        let mut rewritten_then: Vec<Arc<dyn PhysicalExpr>> = Vec::with_capacity(case_expr_ref.when_then_expr().len());
 
-        for (_cond, val) in case_expr_ref.when_then_expr() {
+        for (cond, val) in case_expr_ref.when_then_expr() {
             // Check if this THEN value is a non-AnyValue type that we can coerce
             let val_dt = val.data_type(&empty_schema).unwrap_or_else(|_| DataType::Null);
             // Skip wrapping for Null type (can't determine actual type from empty schema)
@@ -398,26 +389,16 @@ pub fn rewrite_case_expr(
                 && !is_any_value_data_type(&val_dt)
                 && is_coerceable_to_anyval(&val_dt)
             {
-                rewritten_then.push(Arc::new(AnyValueCoerceExpr::new(Arc::clone(val))));
+                new_when_then.push((Arc::clone(cond), Arc::new(AnyValueCoerceExpr::new(Arc::clone(val)))));
                 any_wrapped = true;
             } else {
-                rewritten_then.push(Arc::clone(val));
+                new_when_then.push((Arc::clone(cond), Arc::clone(val)));
             }
-        }
-
-        // Build new WHEN/THEN pairs
-        let mut new_when_then = Vec::with_capacity(rewritten_then.len());
-        let children = case_expr_ref.children();
-        let mut idx = if has_base { 1usize } else { 0usize };
-        for new_val in rewritten_then {
-            let cond = children[idx].clone();
-            new_when_then.push((cond, new_val));
-            idx += 1;
         }
 
         // Rebuild ELSE expression if present
         let new_else: Option<Arc<dyn PhysicalExpr>> = if has_else {
-            let else_child = children[children.len() - 1].clone();
+            let else_child = case_expr_ref.else_expr().cloned().unwrap();
             let else_dt = else_child.data_type(&empty_schema).unwrap_or_else(|_| DataType::Null);
             if else_dt != DataType::Null
                 && !is_any_value_data_type(&else_dt)
