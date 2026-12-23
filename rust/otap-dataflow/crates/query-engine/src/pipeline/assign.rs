@@ -682,6 +682,18 @@ impl AssignPipelineStage {
                 &update_parent_ids,
             )?;
 
+            // coerce a scalar AnyValue struct into a basic scalar value for the one present type.
+            if let ColumnarValue::Scalar(ref s) = scoped_value.values
+                && is_any_value_data_type(&s.data_type())
+            {
+                let arr = s.to_array()?;
+                // TODO - this function doesn't have a very efficient implementation.
+                // consider something bespoke for this.
+                let coerced = attempt_coerce_value_column_from_any_value_struct_column(&arr).unwrap();
+                let scalar = ScalarValue::try_from_array(coerced.as_ref(), 0).unwrap();
+                scoped_value.values = ColumnarValue::Scalar(scalar);
+            }
+
             // Attempt to coerce the AnyValue into a single column. In this case, we do this as an
             // optimization: this makes the join faster because we can take fewer columns, and it
             // also makes it so we avoid entering `decompose_any_value_upsert` upsert.
@@ -1047,6 +1059,8 @@ impl PipelineStage for AssignPipelineStage {
                     &otap_batch,
                     &EvalContext::new(session_context, exec_state),
                 )?;
+
+                println!("eval_result = {:#?}", eval_result);
                 eval_results.push(eval_result);
             }
 

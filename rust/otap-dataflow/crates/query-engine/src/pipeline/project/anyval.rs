@@ -36,7 +36,12 @@ pub(crate) fn is_any_value_data_type(dt: &DataType) -> bool {
     if let DataType::Struct(fields) = dt {
         fields
             .iter()
-            .any(|f| f.name() == consts::ATTRIBUTE_TYPE && *f.data_type() == DataType::UInt8)
+            .any(|f| {
+                println!("f.name {}", f.name());
+                println!("f.dt = {:?}", f.data_type());
+                println!("matches = {:?}", *f.data_type() == DataType::UInt8);
+                f.name() == consts::ATTRIBUTE_TYPE && *f.data_type() == DataType::UInt8
+            })
     } else {
         false
     }
