@@ -26,7 +26,7 @@ pub struct AnyValToConcreteFunc {
 pub fn any_val_to_concrete(inner: Expr, target: AttributeValueType) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(
         Arc::new(ScalarUDF::new_from_shared_impl(Arc::new(
-            AnyValToConcreteFunc::new(AttributeValueType::Str),
+            AnyValToConcreteFunc::new(target),
         ))),
         vec![inner],
     ))

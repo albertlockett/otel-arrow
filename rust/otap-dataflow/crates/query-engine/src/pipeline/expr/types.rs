@@ -6,6 +6,7 @@
 use std::ops::BitAnd;
 
 use crate::pipeline::expr::VALUE_COLUMN_NAME;
+use crate::pipeline::functions::anyval_cast::anyval_cast;
 use crate::pipeline::planner::DataPointContext;
 use crate::pipeline::{SignalContext, SignalKind};
 
@@ -371,7 +372,8 @@ fn coerce_integer_types(left: &ExprLogicalType, right: &ExprLogicalType) -> Expr
 ///
 /// This is used when coercing the input types for expression operations.
 pub fn cast_expr(expr: &mut Expr, data_type: DataType) {
-    *expr = cast(std::mem::take(expr), data_type)
+    *expr = anyval_cast(std::mem::take(expr), data_type)
+    //*expr = cast(std::mem::take(expr), data_type)
 }
 
 /// Attempt to determine the type of the result of an arithmetic expression performed on the passed
