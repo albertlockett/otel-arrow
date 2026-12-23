@@ -254,6 +254,17 @@ impl AssignPipelineStage {
             // ambiguous, which is the case for attributes/AnyValues, but we've handled AnyValue
             // above, so the remaining types are all concrete and safe to expect here
             .expect("dest column data type");
+        // coerce a scalar AnyValue struct into a basic scalar value for the one present type.
+        if let ColumnarValue::Scalar(s) = &scoped_value.values
+            && is_any_value_data_type(&s.data_type())
+        {
+            let arr = s.to_array()?;
+            let coerced =
+                attempt_coerce_value_column_from_any_value_struct_column(&arr).unwrap();
+            let scalar = ScalarValue::try_from_array(coerced.as_ref(), 0).unwrap();
+            scoped_value.values = ColumnarValue::Scalar(scalar);
+        }
+
         // if we've received an AnyValue as the assignment source, but the destination is not an
         // AnyValue, we coerce attempt to coerce it into a single value
         if let ColumnarValue::Array(values) = &scoped_value.values
@@ -543,6 +554,17 @@ impl AssignPipelineStage {
 
         let column_supports_dict_encoding =
             nested_struct_field_supports_dict_encoding(dest_column_name, dest_field_name);
+
+        // coerce a scalar AnyValue struct into a basic scalar value for the one present type.
+        if let ColumnarValue::Scalar(s) = &scoped_value.values
+            && is_any_value_data_type(&s.data_type())
+        {
+            let arr = s.to_array()?;
+            let coerced =
+                attempt_coerce_value_column_from_any_value_struct_column(&arr).unwrap();
+            let scalar = ScalarValue::try_from_array(coerced.as_ref(), 0).unwrap();
+            scoped_value.values = ColumnarValue::Scalar(scalar);
+        }
 
         if let ColumnarValue::Array(values) = &scoped_value.values
             && is_any_value_data_type(values.data_type())
@@ -1177,6 +1199,8 @@ impl PipelineStage for AssignPipelineStage {
         for i in 0..self.sources.len() {
             let eval_ctx = EvalContext::new(session_context, exec_state);
             let eval_result = self.sources[i].execute_as_value(&otap_batch, &eval_ctx)?;
+            
+            println!("eval_result = {:?}", eval_result);
             let dest_scope = &self.dest_scopes[i];
             match &self.dest_columns[i] {
                 ColumnAccessor::ColumnName(dest_col_name) => {
