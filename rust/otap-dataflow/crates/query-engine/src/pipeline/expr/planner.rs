@@ -47,6 +47,7 @@ use crate::pipeline::expr::{
     DataScope, JoinKind, LeafEval, MissingDataBehaviour, RootParentStruct, ScopedExpr,
     ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
+use crate::pipeline::functions::anyval_aware::AnyValueAwareFunc;
 use crate::pipeline::functions::anyval_nullability::anyval_nullability;
 use crate::pipeline::functions::anyval_to_concrete::{AnyValToConcreteFunc, any_val_to_concrete};
 use crate::pipeline::functions::arith::anyval_arith;
@@ -780,30 +781,39 @@ impl<'a> ExprPlanner<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let arg_col_exprs: Vec<Expr> = children
-            .iter()
-            .enumerate()
-            .map(|(i, child)| {
-                // TODO: This shouldn't be hard-coded to string and it shouldn't be hard-coded
-                // to do this for every argument
-                let mut expr =
-                    any_val_to_concrete(col(arg_column_name(i)), AttributeValueType::Str);
-                if df_udf.requires_dict_downcast {
-                    expr = de_dict(expr)
-                }
-                expr
-                // Expr::ScalarFunction(ScalarFunction::new_udf(
-                //     Arc::new(ScalarUDF::new_from_shared_impl(Arc::new(
-                //         AnyValToConcreteFunc::new(AttributeValueType::Str)
-                //     ))),
-                //     vec![col(arg_column_name(i))]
-                // ))
-                // col(arg_column_name(i))
-            })
-            .collect();
+        let arg_col_exprs: Vec<Expr> = if df_udf.accepts_any_value {
+            // Use raw column names — AnyValueAwareFunc handles runtime type resolution
+            // and dictionary-decoding internally.
+            (0..children.len())
+                .map(|i| col(arg_column_name(i)))
+                .collect()
+        } else {
+            // Original behavior: wrap each arg with any_val_to_concrete
+            children
+                .iter()
+                .enumerate()
+                .map(|(i, child)| {
+                    let mut expr =
+                        any_val_to_concrete(col(arg_column_name(i)), AttributeValueType::Str);
+                    if df_udf.requires_dict_downcast {
+                        expr = de_dict(expr);
+                    }
+                    expr
+                })
+                .collect()
+        };
+
+        // Wrap the inner UDF with AnyValueAwareFunc when the flag is set
+        let udf_for_expr: Arc<ScalarUDF> = if df_udf.accepts_any_value {
+            Arc::new(ScalarUDF::new_from_shared_impl(Arc::new(
+                AnyValueAwareFunc::new(Arc::clone(&df_udf.scalar_udf)),
+            )))
+        } else {
+            Arc::clone(&df_udf.scalar_udf)
+        };
 
         let mut logical_expr =
-            Expr::ScalarFunction(ScalarFunction::new_udf(df_udf.scalar_udf, arg_col_exprs));
+            Expr::ScalarFunction(ScalarFunction::new_udf(udf_for_expr, arg_col_exprs));
 
         if let Some(data_type) = df_udf.cast_result_to {
             logical_expr = cast(logical_expr, data_type);
@@ -2384,10 +2394,7 @@ mod test {
         let planned = planner.plan_scalar(&expr, &[]).unwrap();
 
         // same scope (root + scalar) -> JoinAndEval with AnyValue arithmetic UDF
-        assert!(matches!(
-            planned.expr,
-            ScopedExpr::JoinAndEval { .. }
-        ));
+        assert!(matches!(planned.expr, ScopedExpr::JoinAndEval { .. }));
 
         // execute and verify: severity_numbers are [13, 17, 13], +2 = [15, 19, 15]
         let otap = test_otap();
@@ -2444,10 +2451,7 @@ mod test {
         let op = planner.plan_logical(&logical, &[]).unwrap();
 
         // same scope (root + scalar) -> JoinAndEval
-        assert!(matches!(
-            op,
-            ScopedExpr::JoinAndEval { .. }
-        ));
+        assert!(matches!(op, ScopedExpr::JoinAndEval { .. }));
 
         // execute and verify: rows 0 and 2 have severity_text="WARN"
         let otap = test_otap();

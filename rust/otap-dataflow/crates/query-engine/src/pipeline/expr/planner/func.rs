@@ -108,38 +108,38 @@ impl FunctionDefinition {
                 true,
                 None,
             )),
-            SHA256_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new(
+            SHA256_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new_with_any_value(
                 sha256(),
                 ExprLogicalType::Binary,
                 true,
                 None,
             )),
-            MD5_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new(
+            MD5_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new_with_any_value(
                 md5(),
                 ExprLogicalType::String,
                 true,
                 Some(DataType::Utf8),
             )),
-            FNV_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new(
+            FNV_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new_with_any_value(
                 fnv_hash(),
                 ExprLogicalType::Int64,
                 true,
                 None,
             )),
-            MURMUR3_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new(
+            MURMUR3_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new_with_any_value(
                 murmur3_hash(),
                 ExprLogicalType::Int64,
                 true,
                 None,
             )),
             #[cfg(feature = "sha1-hash")]
-            SHA1_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new(
+            SHA1_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new_with_any_value(
                 sha1_hash(),
                 ExprLogicalType::Binary,
                 true,
                 None,
             )),
-            SHA512_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new(
+            SHA512_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new_with_any_value(
                 sha512(),
                 ExprLogicalType::Binary,
                 true,
@@ -151,13 +151,13 @@ impl FunctionDefinition {
                 true,
                 None,
             )),
-            XXH3_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new(
+            XXH3_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new_with_any_value(
                 xxh3_hash(),
                 ExprLogicalType::Int64,
                 true,
                 None,
             )),
-            XXH128_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new(
+            XXH128_FUNC_NAME => Self::DataFusion(DataFusionFunctionDef::new_with_any_value(
                 xxh128_hash(),
                 ExprLogicalType::Binary,
                 true,
@@ -214,6 +214,11 @@ pub(crate) struct DataFusionFunctionDef {
     pub return_type: ExprLogicalType,
     pub requires_dict_downcast: bool,
     pub cast_result_to: Option<DataType>,
+    /// If true, wrap with [`AnyValueAwareFunc`](crate::pipeline::functions::anyval_aware::AnyValueAwareFunc)
+    /// instead of `any_val_to_concrete`. This allows the function to operate on
+    /// AnyValue attributes whose concrete type (string, bytes, int, etc.) is
+    /// determined at runtime rather than being hard-coded to one type.
+    pub accepts_any_value: bool,
 }
 
 impl DataFusionFunctionDef {
@@ -228,6 +233,23 @@ impl DataFusionFunctionDef {
             return_type,
             requires_dict_downcast,
             cast_result_to,
+            accepts_any_value: false,
+        }
+    }
+
+    /// Create a new `DataFusionFunctionDef` that accepts AnyValue attributes.
+    pub fn new_with_any_value(
+        scalar_udf: Arc<ScalarUDF>,
+        return_type: ExprLogicalType,
+        requires_dict_downcast: bool,
+        cast_result_to: Option<DataType>,
+    ) -> Self {
+        Self {
+            scalar_udf,
+            return_type,
+            requires_dict_downcast,
+            cast_result_to,
+            accepts_any_value: true,
         }
     }
 }

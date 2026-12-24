@@ -311,7 +311,8 @@ fn scalar_anyval_parts(scalar: &ScalarValue) -> (u8, i64, f64) {
         sv if sv.data_type().is_integer() => {
             let arr = scalar.to_array().unwrap();
             let arr = if arr.len() == 1 { arr } else { arr.slice(0, 1) };
-            let val: i64 = if let Some(a) = arr.as_any().downcast_ref::<arrow::array::Int64Array>() {
+            let val: i64 = if let Some(a) = arr.as_any().downcast_ref::<arrow::array::Int64Array>()
+            {
                 if a.is_null(0) { 0 } else { a.value(0) }
             } else if let Some(a) = arr.as_any().downcast_ref::<arrow::array::Int32Array>() {
                 if a.is_null(0) { 0 } else { a.value(0) as i64 }
@@ -510,7 +511,9 @@ fn dispatch_anyval_arith_mixed_left(
 
         let (right_is_int, right_val_i, right_val_d): (bool, i64, f64) = match right_type_val {
             t if t == AttributeValueType::Int as u8 => {
-                let v = right_int_col.as_ref().and_then(|c| get_i64_from_array(c, i));
+                let v = right_int_col
+                    .as_ref()
+                    .and_then(|c| get_i64_from_array(c, i));
                 (true, v.unwrap_or(0), 0.0)
             }
             t if t == AttributeValueType::Double as u8 => {
@@ -811,15 +814,25 @@ impl ScalarUDFImpl for AnyValArithFunc {
             }
             (ColumnarValue::Array(arr), ColumnarValue::Scalar(scalar)) => {
                 let (right_type, right_i, right_d) = scalar_anyval_parts(scalar);
-                Ok(ColumnarValue::Array(
-                    dispatch_anyval_arith_mixed(arr, right_type, right_i, right_d, self.operator, arr.len())?,
-                ))
+                Ok(ColumnarValue::Array(dispatch_anyval_arith_mixed(
+                    arr,
+                    right_type,
+                    right_i,
+                    right_d,
+                    self.operator,
+                    arr.len(),
+                )?))
             }
             (ColumnarValue::Scalar(scalar), ColumnarValue::Array(arr)) => {
                 let (left_type, left_i, left_d) = scalar_anyval_parts(scalar);
-                Ok(ColumnarValue::Array(
-                    dispatch_anyval_arith_mixed_left(left_type, left_i, left_d, arr, self.operator, arr.len())?,
-                ))
+                Ok(ColumnarValue::Array(dispatch_anyval_arith_mixed_left(
+                    left_type,
+                    left_i,
+                    left_d,
+                    arr,
+                    self.operator,
+                    arr.len(),
+                )?))
             }
         }
     }

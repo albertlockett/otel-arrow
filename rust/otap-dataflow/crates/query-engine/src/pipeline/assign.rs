@@ -259,8 +259,7 @@ impl AssignPipelineStage {
             && is_any_value_data_type(&s.data_type())
         {
             let arr = s.to_array()?;
-            let coerced =
-                attempt_coerce_value_column_from_any_value_struct_column(&arr).unwrap();
+            let coerced = attempt_coerce_value_column_from_any_value_struct_column(&arr).unwrap();
             let scalar = ScalarValue::try_from_array(coerced.as_ref(), 0).unwrap();
             scoped_value.values = ColumnarValue::Scalar(scalar);
         }
@@ -560,8 +559,7 @@ impl AssignPipelineStage {
             && is_any_value_data_type(&s.data_type())
         {
             let arr = s.to_array()?;
-            let coerced =
-                attempt_coerce_value_column_from_any_value_struct_column(&arr).unwrap();
+            let coerced = attempt_coerce_value_column_from_any_value_struct_column(&arr).unwrap();
             let scalar = ScalarValue::try_from_array(coerced.as_ref(), 0).unwrap();
             scoped_value.values = ColumnarValue::Scalar(scalar);
         }
@@ -1199,7 +1197,7 @@ impl PipelineStage for AssignPipelineStage {
         for i in 0..self.sources.len() {
             let eval_ctx = EvalContext::new(session_context, exec_state);
             let eval_result = self.sources[i].execute_as_value(&otap_batch, &eval_ctx)?;
-            
+
             println!("eval_result = {:?}", eval_result);
             let dest_scope = &self.dest_scopes[i];
             match &self.dest_columns[i] {
