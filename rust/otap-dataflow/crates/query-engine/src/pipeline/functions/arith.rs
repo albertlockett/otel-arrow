@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, StructArray, UInt8Array};
+use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, StructArray, UInt8Array};
 use arrow::datatypes::{DataType, Field};
 use datafusion::common::exec_err;
 use datafusion::error::Result;
@@ -296,6 +296,282 @@ fn concrete_arithmetic(
     }
 }
 
+/// Extract a concrete scalar's type tag and numeric value for arithmetic.
+///
+/// Returns `(type_discriminant, int_val, double_val)` where:
+/// - type_discriminant is `AttributeValueType::Int` or `Double`
+/// - int_val/double_val holds the scalar's value (the non-matching field is 0)
+fn scalar_anyval_parts(scalar: &ScalarValue) -> (u8, i64, f64) {
+    match scalar {
+        ScalarValue::Int64(Some(v)) => (AttributeValueType::Int as u8, *v, 0.0),
+        ScalarValue::Int64(None) => (AttributeValueType::Double as u8, 0, 0.0),
+        ScalarValue::Float64(Some(v)) => (AttributeValueType::Double as u8, 0, *v),
+        ScalarValue::Float64(None) => (AttributeValueType::Double as u8, 0, 0.0),
+        // Int32 and other integer types promoted to Double
+        sv if sv.data_type().is_integer() => {
+            let arr = scalar.to_array().unwrap();
+            let arr = if arr.len() == 1 { arr } else { arr.slice(0, 1) };
+            let val: i64 = if let Some(a) = arr.as_any().downcast_ref::<arrow::array::Int64Array>() {
+                if a.is_null(0) { 0 } else { a.value(0) }
+            } else if let Some(a) = arr.as_any().downcast_ref::<arrow::array::Int32Array>() {
+                if a.is_null(0) { 0 } else { a.value(0) as i64 }
+            } else {
+                0
+            };
+            (AttributeValueType::Double as u8, 0, val as f64)
+        }
+        _ => unreachable!(
+            "concrete numeric types should be handled by both_concrete path, not anyval_arith"
+        ),
+    }
+}
+
+/// Arithmetic dispatch when one side is an AnyValue struct array and the other
+/// is a concrete scalar value.
+///
+/// `left_anyval` and `right_anyval` are both AnyValue StructArrays (used when
+/// both sides are arrays/scalars that have been converted).
+fn dispatch_anyval_arith_mixed(
+    left_arr: &ArrayRef,
+    right_type: u8,
+    right_val_i: i64,
+    right_val_d: f64,
+    operator: Operator,
+    num_rows: usize,
+) -> Result<ArrayRef> {
+    let left_anyval_arr = left_arr
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(format!(
+                "anyval_arith: left argument expected AnyValue struct, got {:?}",
+                left_arr.data_type()
+            ))
+        })?;
+
+    let left_type_arr = left_anyval_arr
+        .column_by_name(consts::ATTRIBUTE_TYPE)
+        .ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(
+                "anyval_arith: AnyValue struct missing 'type' field (left)".to_string(),
+            )
+        })?
+        .as_any()
+        .downcast_ref::<UInt8Array>()
+        .ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(
+                "anyval_arith: 'type' field expected UInt8 (left)".to_string(),
+            )
+        })?;
+
+    let left_int_col = left_anyval_arr
+        .column_by_name(consts::ATTRIBUTE_INT)
+        .cloned();
+    let left_double_col = left_anyval_arr
+        .column_by_name(consts::ATTRIBUTE_DOUBLE)
+        .cloned();
+
+    let right_is_int = right_type == AttributeValueType::Int as u8;
+
+    let mut result_type_builder = arrow::array::UInt8Builder::with_capacity(num_rows);
+    let mut result_int_builder = arrow::array::Int64Builder::with_capacity(num_rows);
+    let mut result_double_builder = arrow::array::Float64Builder::with_capacity(num_rows);
+
+    for i in 0..num_rows {
+        if !left_anyval_arr.is_valid(i) || left_type_arr.is_null(i) {
+            result_type_builder.append_null();
+            result_int_builder.append_null();
+            result_double_builder.append_null();
+            continue;
+        }
+
+        let left_type_val = left_type_arr.value(i);
+
+        let (left_is_int, left_val_i, left_val_d): (bool, i64, f64) = match left_type_val {
+            t if t == AttributeValueType::Int as u8 => {
+                let v = left_int_col.as_ref().and_then(|c| get_i64_from_array(c, i));
+                (true, v.unwrap_or(0), 0.0)
+            }
+            t if t == AttributeValueType::Double as u8 => {
+                let v = left_double_col
+                    .as_ref()
+                    .and_then(|c| get_f64_from_array(c, i));
+                (false, 0, v.unwrap_or(0.0))
+            }
+            other => {
+                return Err(datafusion::error::DataFusionError::Execution(format!(
+                    "anyval_arith: unsupported left value type {} at row {}",
+                    other, i
+                )));
+            }
+        };
+
+        // Right side is a concrete scalar (always valid, always present)
+        let right_val_i = right_val_i;
+        let right_val_d = right_val_d;
+
+        let use_double = !left_is_int || !right_is_int;
+        if use_double {
+            let ld = if left_is_int {
+                left_val_i as f64
+            } else {
+                left_val_d
+            };
+            let rd = if right_is_int {
+                right_val_i as f64
+            } else {
+                right_val_d
+            };
+            result_type_builder.append_value(AttributeValueType::Double as u8);
+            result_int_builder.append_null();
+            result_double_builder.append_value(f64_apply(ld, rd, operator));
+        } else {
+            result_type_builder.append_value(AttributeValueType::Int as u8);
+            result_int_builder.append_value(i64_apply(left_val_i, right_val_i, operator));
+            result_double_builder.append_null();
+        }
+    }
+
+    let fields: Vec<Arc<Field>> = vec![
+        Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, true)),
+        Arc::new(Field::new(consts::ATTRIBUTE_INT, DataType::Int64, true)),
+        Arc::new(Field::new(
+            consts::ATTRIBUTE_DOUBLE,
+            DataType::Float64,
+            true,
+        )),
+    ];
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(result_type_builder.finish()),
+        Arc::new(result_int_builder.finish()),
+        Arc::new(result_double_builder.finish()),
+    ];
+
+    Ok(Arc::new(StructArray::new(fields.into(), columns, None)))
+}
+
+/// Symmetric variant of [`dispatch_anyval_arith_mixed`] when the scalar is on the left.
+fn dispatch_anyval_arith_mixed_left(
+    left_type: u8,
+    left_val_i: i64,
+    left_val_d: f64,
+    right_arr: &ArrayRef,
+    operator: Operator,
+    num_rows: usize,
+) -> Result<ArrayRef> {
+    let right_anyval_arr = right_arr
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(format!(
+                "anyval_arith: right argument expected AnyValue struct, got {:?}",
+                right_arr.data_type()
+            ))
+        })?;
+
+    let right_type_arr = right_anyval_arr
+        .column_by_name(consts::ATTRIBUTE_TYPE)
+        .ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(
+                "anyval_arith: AnyValue struct missing 'type' field (right)".to_string(),
+            )
+        })?
+        .as_any()
+        .downcast_ref::<UInt8Array>()
+        .ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(
+                "anyval_arith: 'type' field expected UInt8 (right)".to_string(),
+            )
+        })?;
+
+    let right_int_col = right_anyval_arr
+        .column_by_name(consts::ATTRIBUTE_INT)
+        .cloned();
+    let right_double_col = right_anyval_arr
+        .column_by_name(consts::ATTRIBUTE_DOUBLE)
+        .cloned();
+
+    let left_is_int = left_type == AttributeValueType::Int as u8;
+
+    let mut result_type_builder = arrow::array::UInt8Builder::with_capacity(num_rows);
+    let mut result_int_builder = arrow::array::Int64Builder::with_capacity(num_rows);
+    let mut result_double_builder = arrow::array::Float64Builder::with_capacity(num_rows);
+
+    for i in 0..num_rows {
+        if !right_anyval_arr.is_valid(i) || right_type_arr.is_null(i) {
+            result_type_builder.append_null();
+            result_int_builder.append_null();
+            result_double_builder.append_null();
+            continue;
+        }
+
+        let right_type_val = right_type_arr.value(i);
+
+        let (right_is_int, right_val_i, right_val_d): (bool, i64, f64) = match right_type_val {
+            t if t == AttributeValueType::Int as u8 => {
+                let v = right_int_col.as_ref().and_then(|c| get_i64_from_array(c, i));
+                (true, v.unwrap_or(0), 0.0)
+            }
+            t if t == AttributeValueType::Double as u8 => {
+                let v = right_double_col
+                    .as_ref()
+                    .and_then(|c| get_f64_from_array(c, i));
+                (false, 0, v.unwrap_or(0.0))
+            }
+            other => {
+                return Err(datafusion::error::DataFusionError::Execution(format!(
+                    "anyval_arith: unsupported right value type {} at row {}",
+                    other, i
+                )));
+            }
+        };
+
+        let left_is_int = left_is_int;
+        let left_val_i = left_val_i;
+        let left_val_d = left_val_d;
+
+        let use_double = !left_is_int || !right_is_int;
+        if use_double {
+            let ld = if left_is_int {
+                left_val_i as f64
+            } else {
+                left_val_d
+            };
+            let rd = if right_is_int {
+                right_val_i as f64
+            } else {
+                right_val_d
+            };
+            result_type_builder.append_value(AttributeValueType::Double as u8);
+            result_int_builder.append_null();
+            result_double_builder.append_value(f64_apply(ld, rd, operator));
+        } else {
+            result_type_builder.append_value(AttributeValueType::Int as u8);
+            result_int_builder.append_value(i64_apply(left_val_i, right_val_i, operator));
+            result_double_builder.append_null();
+        }
+    }
+
+    let fields: Vec<Arc<Field>> = vec![
+        Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, true)),
+        Arc::new(Field::new(consts::ATTRIBUTE_INT, DataType::Int64, true)),
+        Arc::new(Field::new(
+            consts::ATTRIBUTE_DOUBLE,
+            DataType::Float64,
+            true,
+        )),
+    ];
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(result_type_builder.finish()),
+        Arc::new(result_int_builder.finish()),
+        Arc::new(result_double_builder.finish()),
+    ];
+
+    Ok(Arc::new(StructArray::new(fields.into(), columns, None)))
+}
+
 fn dispatch_anyval_arithmetic(
     left_arr: &ArrayRef,
     right_arr: &ArrayRef,
@@ -533,12 +809,18 @@ impl ScalarUDFImpl for AnyValArithFunc {
                 let scalar = ScalarValue::try_from_array(&result, 0)?;
                 Ok(ColumnarValue::Scalar(scalar))
             }
-            (ColumnarValue::Array(arr), ColumnarValue::Scalar(scalar)) => Ok(ColumnarValue::Array(
-                dispatch_anyval_arithmetic(arr, &scalar.to_array()?, self.operator, arr.len())?,
-            )),
-            (ColumnarValue::Scalar(scalar), ColumnarValue::Array(arr)) => Ok(ColumnarValue::Array(
-                dispatch_anyval_arithmetic(&scalar.to_array()?, arr, self.operator, arr.len())?,
-            )),
+            (ColumnarValue::Array(arr), ColumnarValue::Scalar(scalar)) => {
+                let (right_type, right_i, right_d) = scalar_anyval_parts(scalar);
+                Ok(ColumnarValue::Array(
+                    dispatch_anyval_arith_mixed(arr, right_type, right_i, right_d, self.operator, arr.len())?,
+                ))
+            }
+            (ColumnarValue::Scalar(scalar), ColumnarValue::Array(arr)) => {
+                let (left_type, left_i, left_d) = scalar_anyval_parts(scalar);
+                Ok(ColumnarValue::Array(
+                    dispatch_anyval_arith_mixed_left(left_type, left_i, left_d, arr, self.operator, arr.len())?,
+                ))
+            }
         }
     }
 
